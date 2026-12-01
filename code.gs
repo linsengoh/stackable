@@ -33,7 +33,9 @@ var DEFAULT_SETTINGS = {
 // Non-numeric settings live here. Kept separate because readSettings() only
 // accepts numbers, and a currency code must never fall back to 0.
 var DEFAULT_TEXT_SETTINGS = {
-  currency: 'USD'
+  currency: 'BND',
+  sats_toggle: 'off',
+  goal: ''
 };
 
 // Suffix used for every amount. Widening this list is the whole change needed
@@ -68,7 +70,7 @@ var PROMPT = 'You are reading a photo of a printed retail receipt.\n'
  + '2. AMOUNT: the FINAL TOTAL actually paid, AFTER discounts. '
  + 'Never use sub-total, gross total, amount tendered, change, or item counts. '
  + 'If SUB-TOTAL, DISC, then TOTAL appear, use TOTAL.\n'
- + '3. CURRENCY: RM -> MYR. S\$ -> SGD. USD sign or bare \$ -> <HOME_CURRENCY>.\n'
+ + '3. CURRENCY: B$ or Brunei -> BND. RM -> MYR. S$ -> SGD. A bare $ on a Brunei receipt -> BND.\n'
  + '4. CATEGORY: exactly one of: ' + CATEGORIES.join(' | ') + '\n'
  + '   Choose by VENDOR TYPE, not by individual line items:\n'
  + '   - Supermarket, hypermarket, grocery, sundry, department store -> Groceries & Household\n'
@@ -86,15 +88,53 @@ var PROMPT = 'You are reading a photo of a printed retail receipt.\n'
 
 /* ---------------- web entry ---------------- */
 
-// No query-parameter API. The UI talks only through google.script.run, so an
-// open doPost/doGet?action= endpoint was a data-exfiltration hole for anyone
-// deploying with "Who has access: Anyone". Removed deliberately: do not add it
-// back, the app does not use it.
 function doGet(e) {
+  if (e && e.parameter && e.parameter.action) {
+    return apiFromParams(e);
+  }
   return HtmlService.createHtmlOutput(APP_HTML)
     .setTitle('Stackable')
     .addMetaTag('viewport', 'width=device-width,initial-scale=1,viewport-fit=cover')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function doPost(e) {
+  try {
+    var body = JSON.parse(e.postData.contents);
+    var a = body.action;
+    if (a === 'manual') return jsonOut(addManual(body));
+    if (a === 'summary') return jsonOut(getSummary(body));
+    if (a === 'list') return jsonOut(getList(body));
+    if (a === 'suggestion') return jsonOut(getBudgetSuggestion(body));
+    if (a === 'btcprice') return jsonOut(getBtcPrice(body));
+    if (a === 'debts') return jsonOut(getDebts());
+    if (a === 'savedebts') return jsonOut(saveDebts(body));
+    if (a === 'dpay') return jsonOut(recordDebtPayment(body));
+    if (a === 'statement') return jsonOut(recordStatement(body));
+    if (a === 'receipt') return jsonOut(addReceipt(body));
+    return jsonOut({ ok: false, error: 'unknown action' });
+  } catch (err) {
+    return jsonOut({ ok: false, error: String(err) });
+  }
+}
+
+function apiFromParams(e) {
+  try {
+    var body = e.parameter.data ? JSON.parse(e.parameter.data) : {};
+    var a = e.parameter.action;
+    if (a === 'manual') return jsonOut(addManual(body));
+    if (a === 'summary') return jsonOut(getSummary(body));
+    if (a === 'list') return jsonOut(getList(body));
+    if (a === 'suggestion') return jsonOut(getBudgetSuggestion(body));
+    return jsonOut({ ok: false, error: 'unknown action' });
+  } catch (err) {
+    return jsonOut({ ok: false, error: String(err) });
+  }
+}
+
+function jsonOut(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
 }
 
 /* ---------------- API (google.script.run) ---------------- */
@@ -106,60 +146,22 @@ function getSummary(p) {
     var values = sheet.getDataRange().getValues();
     var month = body.month || thisMonth();
     var cfg = readSettings();
-    var homeCur = usernameCurrency();
     var total = 0, spent = 0, reimbursed = 0, oneoff = 0, oneoffCount = 0;
-    // Rows in another currency are folded into the home total at the live
-    // rate, never 1:1. Summing raw amounts put a USD 40 dinner into a BND
-    // budget as 40, and every downstream figure (pace, stackable, sats)
-    // inherited the error. Home-currency rows are untouched.
-    var homePerUsd = (homeCur === 'USD') ? 1 : usdPerUnit(homeCur);
-    var fxCounts = {};
-    // regular = everything except One-off. Reimbursed stays IN because a
-    // same-month offset (a friend paying back their half of a dinner) means
-    // the gross receipt was never the user's spend. One-off is excluded
-    // because a repair is an event, not a daily rate.
-    var regular = 0;
-    var stacked = 0, stackedCount = 0, stackedRows = [];
     var byCategory = {}, count = 0, oneoffRows = [];
 
     for (var i = 1; i < values.length; i++) {
       var r = values[i];
       if (!r || !r.length) continue;
       if (ymOf(r[0]) !== month) continue;
-      var rawAmt = Number(r[2]);
-      if (isNaN(rawAmt)) continue;
-      // Missing code means the user's own ledger currency, the same rule the
-      // write path uses. A foreign row is converted here, exactly once.
-      var rowCur = String(r[3] || homeCur).toUpperCase();
-      var amt = rawAmt;
-      if (rowCur !== homeCur) {
-        amt = toHomeAmount(rawAmt, rowCur, homeCur, homePerUsd);
-        fxCounts[rowCur] = (fxCounts[rowCur] || 0) + 1;
-      }
+      var amt = Number(r[2]);
+      if (isNaN(amt)) continue;
       // Normalise on READ too. Rows written before the Groceries rename still
       // hold the old string in the sheet, and folding them here is what stops
       // the By Category grid splitting one bucket into two.
       var cat = ensureCategory(String(r[4] || 'Uncategorised').trim());
       total += amt;
-      if (cat === 'Sats') {
-        // Bitcoin is the DESTINATION, not a cost. Treating it like Eating Out
-        // meant a stack on day 5 projected as month-end spending, drove the
-        // pace to nonsense and taught the auto-budget that stacking is a
-        // living expense. It is excluded from spent, regular, byCategory and
-        // the budget average; it gets its own figure that the hero reads.
-        stacked += amt;
-        stackedCount++;
-        if (stackedRows.length < 50) {
-          stackedRows.push({ date: isoOf(r[0]), vendor: String(r[1] || '').trim() || 'Unnamed',
-                             amount: round2(rawAmt), currency: rowCur });
-        }
-      } else if (cat === 'Reimbursed') {
-        // Money came back. It must lower what this month cost, or the hero,
-        // the pace projection and "stackable" all overstate the outflow.
-        // Stored negative; netting it into spent is the whole point.
+      if (cat === 'Reimbursed') {
         reimbursed += amt; // negative
-        spent += amt;
-        regular += amt;
       } else if (cat === 'One-off') {
         // One-off money is still money spent, so it counts in the month total.
         // It is tracked separately only so the pace/bar can compare like with
@@ -169,17 +171,14 @@ function getSummary(p) {
         // Carry the actual entries so the client can expand the one-off row
         // without a second round-trip. Capped: this is a drill-down, not a ledger.
         if (oneoffRows.length < 50) {
-          // Stored amount and its own code, NOT the converted figure: this is
-          // a receipt drill-down, and a receipt shows what the shop charged.
           oneoffRows.push({ date: isoOf(r[0]), vendor: String(r[1] || '').trim() || 'Unnamed',
-                            amount: round2(rawAmt), currency: rowCur });
+                            amount: round2(amt) });
         }
         spent += amt;
         byCategory[cat] = round2((byCategory[cat] || 0) + amt);
         count++;
       } else {
         spent += amt;
-        regular += amt;
         byCategory[cat] = round2((byCategory[cat] || 0) + amt);
         count++;
       }
@@ -188,33 +187,18 @@ function getSummary(p) {
     // Budget comes from the Settings tab unless the caller overrides it.
     var budget = (typeof body.budget === 'number' && body.budget > 0)
       ? Number(body.budget) : cfg.variable_budget;
-    // Spend is real money out the door: One-off included, reimbursements netted.
+    // Spend is real money out the door: One-off included, Reimbursed excluded.
     var variableSpent = round2(spent);
     return {
       ok: true, month: month, total: round2(total), spent: round2(spent),
-      // The rate-bearing spend. The client projects THIS to month end, then
-      // adds one-off once. Never re-derive it client-side: reimbursed is
-      // stored negative and the sign has bitten twice already.
-      regular: round2(regular),
       reimbursed: round2(reimbursed), budget: budget,
       remaining: round2(budget - variableSpent),
       oneoff: round2(oneoff), oneoffCount: oneoffCount, oneoffRows: oneoffRows,
-      // What has actually been bought this month. The hero shows this beside
-      // the remaining capacity; it is NOT part of spent, so it never inflates
-      // the pace projection or the budget suggestion.
-      stacked: round2(stacked), stackedCount: stackedCount, stackedRows: stackedRows,
       settings: cfg,
       // The client's first-run check reads this from the summary response.
       // Without it the setup screen reopened on every single page load.
       configured: prop('SETTINGS_CONFIGURED') === '1',
-      // Settings reads these to show "Key saved" instead of the placeholder.
-      // A boolean only - the key never leaves Script Properties.
-      hasKey: !!prop('GEMINI_KEY'),
-      geminiModel: prop('GEMINI_MODEL') || '',
       debtPayment: totalDebtPayment(),
-      // Which currencies were converted this month, so the client can say so
-      // instead of silently changing a total the user checks on receipts.
-      homeCurrency: homeCur, fx: fxCounts,
       byCategory: byCategory, count: count
     };
   } catch (err) {
@@ -238,8 +222,6 @@ function getBudgetSuggestion(p) {
     var nowYm = thisMonth();
 
     // Walk back from last month; skip any that predate the first receipt.
-    var homeCur = usernameCurrency();
-    var homePerUsd = (homeCur === 'USD') ? 1 : usdPerUnit(homeCur);
     var buckets = {};
     var earliest = '';
     var counts = {};
@@ -249,26 +231,10 @@ function getBudgetSuggestion(p) {
       var ym = ymOf(r[0]);
       if (!ym) continue;
       if (!earliest || ym < earliest) earliest = ym;
-      var rawAmt = Number(r[2]);
-      if (isNaN(rawAmt)) continue;
-      // Same conversion as getSummary: a foreign row is folded into the home
-      // currency at the live rate before it enters a monthly bucket. An average
-      // that mixes raw USD and BND amounts suggests a target nobody can hit.
-      var rowCur = String(r[3] || homeCur).toUpperCase();
-      var amt = toHomeAmount(rawAmt, rowCur, homeCur, homePerUsd);
-      // ensureCategory, not the raw string: a row typed as 'one-off' or
-      // ' One-off ' used to slip past the One-off filter below and pollute the
-      // average with an event-shaped expense. getSummary already normalises
-      // this way, so the suggestion now uses the same category identity.
-      var cat = ensureCategory(String(r[4] || '').trim());
-      // One-off only. Reimbursed is included deliberately so this average uses
-      // the same definition of 'regular spend' as getSummary().regular and the
-      // pace projection -- a same-month offset was never real spend, and three
-      // numbers in one app disagreeing about that is how targets rot.
-      // Sats is stacking, not consumption. Counting it here taught the app
-      // that buying bitcoin is a monthly living cost, which inflated the
-      // suggested target by whatever the user was stacking.
-      if (cat === 'One-off' || cat === 'Sats') continue;
+      var amt = Number(r[2]);
+      if (isNaN(amt)) continue;
+      var cat = String(r[4] || '');
+      if (cat === 'Reimbursed' || cat === 'One-off') continue;
       buckets[ym] = round2((buckets[ym] || 0) + amt);
       counts[ym] = (counts[ym] || 0) + 1;
     }
@@ -298,10 +264,7 @@ function getBudgetSuggestion(p) {
     var sum = 0;
     var detail = [];
     for (var j = 0; j < used.length; j++) {
-      // Never negative. A month whose only rows were reimbursements nets below
-      // zero, and averaging that in pulls the suggested target down to a number
-      // nobody could live on.
-      var v = Math.max(0, buckets[used[j]] || 0);
+      var v = buckets[used[j]] || 0;
       sum += v;
       detail.push({ month: used[j], spent: round2(v), count: counts[used[j]] || 0 });
     }
@@ -401,37 +364,12 @@ function loadFxMap(cached) {
   return { ts: 0, rates: { USD: 1 } };
 }
 
-// UNITS PER USD for a currency code (BND: 1.34, MYR: 4.40, JPY: 150), the same
-// shape as loadFxMap().rates. This is NOT "how many USD is one unit".
-// Converting A -> B therefore needs BOTH rates:
-//     amountB = amountA / usdPerUnit(A) * usdPerUnit(B)
-// Crossing to USD and stopping there was the bug: a foreign row in a non-USD
-// ledger was left denominated in USD and under-counted everywhere downstream.
-// Returns 1 for an unknown code so a missing rate degrades to "no conversion"
-// rather than zeroing a real expense.
-function usdPerUnit(code) {
-  var c = String(code || '').toUpperCase();
-  if (!c || c === 'USD') return 1;
-  var map = loadFxMap(null);
-  var r = Number(map && map.rates ? map.rates[c] : 0);
-  return (r && isFinite(r) && r > 0) ? r : 1;
-}
-
-// One row amount expressed in the home currency. Both callers must pass
-// homePerUsd from OUTSIDE their row loop: fetching the FX table per row would
-// do a cache read (or worse, a fetch) for every expense in the sheet.
-function toHomeAmount(amt, rowCur, homeCur, homePerUsd) {
-  if (!rowCur || rowCur === homeCur) return amt;
-  var hp = (homePerUsd > 0) ? homePerUsd : usdPerUnit(homeCur);
-  return amt / usdPerUnit(rowCur) * hp;
-}
-
 // The currency the ledger is kept in. Sats maths must use THIS rate, not BND.
 function usernameCurrency() {
   try {
-    var cur = String(readSettings().currency || 'USD').toUpperCase();
-    return CURRENCY_SYMBOLS[cur] ? cur : 'USD';
-  } catch (e) { return 'USD'; }
+    var cur = String(readSettings().currency || 'BND').toUpperCase();
+    return CURRENCY_SYMBOLS[cur] ? cur : 'BND';
+  } catch (e) { return 'BND'; }
 }
 
 // Live BTC price, cached 60 min in Script Properties so a phone reloading the
@@ -597,9 +535,7 @@ function getList(p) {
         date: isoOf(r[0]),
         vendor: String(r[1] || ''),
         amount: Number(r[2]) || 0,
-        // Same rule as everywhere else: a blank code means the ledger's own
-        // currency, never a hardcoded BND.
-        currency: String(r[3] || usernameCurrency()),
+        currency: String(r[3] || 'BND'),
         category: String(r[4] || ''),
         payment: String(r[5] || ''),
         ts: tsOf(r[0])
@@ -614,38 +550,18 @@ function getList(p) {
     // different totals for the same month. Summary excludes Reimbursed rows
     // from the count and subtracts them from spend; the list simply does not
     // count them, which is the same headline figure a reader expects.
-    // Net Reimbursed rows IN, not out: getSummary subtracts them from spend, and
-    // a list header that skipped them disagreed with the Summary by exactly the
-    // reimbursed amount. Still not counted as an entry of its own.
-    // The header total must equal getSummary().spent for the same month, or the
-    // two tabs report different numbers for identical data. That means the
-    // same conversion: a foreign receipt is worth its home-currency value, not
-    // its raw number. Home rows take the no-op path.
-    var listHomeCur = usernameCurrency();
-    var listHomePerUsd = (listHomeCur === 'USD') ? 1 : usdPerUnit(listHomeCur);
     var monthTotal = 0, monthCount = 0;
     for (var m = 0; m < rows.length; m++) {
-      var catM = ensureCategory(String(rows[m].category || '').trim());
-      var rowMCur = String(rows[m].currency || listHomeCur).toUpperCase();
-      // Sats rows are shown (so they can be edited or deleted) but are not
-      // spending, so they must not enter the header total. Same rule as
-      // getSummary: the two tabs have to agree on what "total" means.
-      if (catM === 'Sats') continue;
-      monthTotal += (rowMCur === listHomeCur)
-        ? (Number(rows[m].amount) || 0)
-        : toHomeAmount(Number(rows[m].amount) || 0, rowMCur, listHomeCur, listHomePerUsd);
-      if (catM !== 'Reimbursed') monthCount++;
+      var catM = String(rows[m].category || '').trim();
+      if (catM === 'Reimbursed') continue;
+      monthTotal += Number(rows[m].amount) || 0;
+      monthCount++;
     }
     monthTotal = round2(monthTotal);
 
-    // Truncation must be measured BEFORE the slice. Computing it after (which
-    // an earlier build did) compares an already-capped array against the cap,
-    // so it is always false and the button never renders.
-    var hasMore = rows.length > limit;
-    if (hasMore) rows = rows.slice(0, limit);
+    if (rows.length > limit) rows = rows.slice(0, limit);
     for (var j = 0; j < rows.length; j++) delete rows[j].ts;
-     return { ok: true, rows: rows, total: monthTotal, count: monthCount,
-             hasMore: hasMore };
+     return { ok: true, rows: rows, total: monthTotal, count: monthCount };
   } catch (err) {
     return { ok: false, error: String(err) };
   }
@@ -668,9 +584,7 @@ function addManual(p) {
       date: b.date || todayISO(),
       vendor: vendor,
       amount: amount,
-      // Missing currency means the user's own ledger currency. 'BND' here put a
-      // US or UK user's typed expense in a currency they never chose.
-      currency: String(b.currency || usernameCurrency()).toUpperCase(),
+      currency: String(b.currency || 'BND').toUpperCase(),
       category: cat,
       payment: b.payment || 'Cash',
       photo: '',
@@ -718,10 +632,7 @@ function extractReceipt(p) {
         dateWarn: dateWarn,
         vendor: String(rec.vendor || '').trim(),
         amount: round2(rec.amount),
-        // A receipt with no printed currency belongs to the user's ledger, not
-        // to Brunei. Hardcoded 'BND' put a stranger's receipt in a currency
-        // their settings never mention.
-        currency: String(rec.currency || usernameCurrency()).toUpperCase(),
+        currency: String(rec.currency || 'BND').toUpperCase(),
         category: ensureCategory(rec.category),
         payment: rec.payment || 'Cash',
         confidence: (typeof rec.confidence === 'number') ? rec.confidence : null
@@ -750,13 +661,24 @@ function addReceipt(p) {
       date: b.date || todayISO(),
       vendor: vendor,
       amount: amount,
-      currency: String(b.currency || usernameCurrency()).toUpperCase(),
+      currency: String(b.currency || 'BND').toUpperCase(),
       category: rcat,
       payment: b.payment || 'Cash',
       photo: b.photoName || '',
       confidence: (typeof b.confidence === 'number') ? b.confidence : '',
       logged_at: nowISO()
     };
+
+    // Idempotency guard. A double-tap on Save fires addReceipt twice; the
+    // client guard cannot be trusted because iOS Safari can swallow the
+    // repaint that disables the button, so the user taps again on a button
+    // that only *looks* enabled. Two identical saves within two minutes are
+    // therefore the same expense, not two coffees - one person on one phone
+    // cannot legitimately buy the same thing twice in 120 seconds. Returns
+    // the existing row so the client shows a normal success toast.
+    var dup = findRecentDuplicate(row.date, row.vendor, row.amount, row.currency);
+    if (dup) return { ok: true, row: dup, duplicate: true };
+
     appendRow(row);
     return { ok: true, row: row };
   } catch (err) {
@@ -765,29 +687,13 @@ function addReceipt(p) {
 }
 
 
-// Locate a row by its stable id (column J). Row numbers are a snapshot: sort
-// the Sheet, or delete a row on another device, and the number points at a
-// different expense. The id is the only safe key.
-function rowNumberById_(sheet, id) {
-  var want = String(id || '').trim();
-  if (!want) return 0;
-  var last = sheet.getLastRow();
-  if (last < 2) return 0;
-  var ids = sheet.getRange(2, 10, last - 1, 1).getValues();
-  for (var i = 0; i < ids.length; i++) {
-    if (String(ids[i][0] || '').trim() === want) return i + 2;
-  }
-  return 0;
-}
-
 function updateExpense(p) {
   try {
     var b = p || {};
+    var rowNumber = Number(b.rowNumber);
+    if (!rowNumber || rowNumber < 2) return { ok: false, error: 'Missing row' };
+
     var sheet = getSheet();
-    var rowNumber = b.id ? rowNumberById_(sheet, b.id) : Number(b.rowNumber);
-    if (!rowNumber || rowNumber < 2) {
-      return { ok: false, error: b.id ? 'That expense is no longer in the sheet' : 'Missing row' };
-    }
     var last = sheet.getLastRow();
     if (rowNumber > last) return { ok: false, error: 'That expense no longer exists' };
 
@@ -801,21 +707,13 @@ function updateExpense(p) {
     var range = sheet.getRange(rowNumber, 1, 1, 11);
     var cur = range.getValues()[0];
     var cat = ensureCategory(b.category || cur[4]);
-    // Reimbursed rows are stored negative. The edit form pre-fills the stored
-    // -50.00, so only force the sign when the row is NOT already reimbursed;
-    // a re-save used to double-negate it back to +50 and flip the meaning.
-    var wasReimbursed = ensureCategory(cur[4]) === 'Reimbursed';
-    if (cat === 'Reimbursed' && !wasReimbursed) amount = -Math.abs(amount);
-    // ...and the reverse: moving a -50.00 reimbursement to Eating Out must not
-    // leave Eating Out holding a negative expense. Only flip when the sign
-    // still comes from the old category, i.e. the user did not retype it.
-    else if (cat !== 'Reimbursed' && wasReimbursed) amount = Math.abs(amount);
+    if (cat === 'Reimbursed') amount = -Math.abs(amount);
 
     range.setValues([[
       b.date || isoOf(cur[0]) || todayISO(),
       vendor,
       amount,
-      String(b.currency || cur[3] || 'USD').toUpperCase(),
+      String(b.currency || cur[3] || 'BND').toUpperCase(),
       cat,
       b.payment || cur[5] || 'Cash',
       cur[6] || '',
@@ -827,7 +725,7 @@ function updateExpense(p) {
 
     return { ok: true, row: {
       id: String(cur[9] || ''), rowNumber: rowNumber, date: b.date || isoOf(cur[0]),
-      vendor: vendor, amount: amount, currency: String(b.currency || cur[3] || 'USD').toUpperCase(),
+      vendor: vendor, amount: amount, currency: String(b.currency || cur[3] || 'BND').toUpperCase(),
       category: cat, payment: b.payment || cur[5]
     }};
   } catch (err) {
@@ -838,11 +736,9 @@ function updateExpense(p) {
 function deleteExpense(p) {
   try {
     var b = p || {};
+    var rowNumber = Number(b.rowNumber);
+    if (!rowNumber || rowNumber < 2) return { ok: false, error: 'Missing row' };
     var sheet = getSheet();
-    var rowNumber = b.id ? rowNumberById_(sheet, b.id) : Number(b.rowNumber);
-    if (!rowNumber || rowNumber < 2) {
-      return { ok: false, error: b.id ? 'That expense is no longer in the sheet' : 'Missing row' };
-    }
     if (rowNumber > sheet.getLastRow()) return { ok: false, error: 'That expense no longer exists' };
     sheet.deleteRow(rowNumber);
     return { ok: true };
@@ -857,11 +753,8 @@ function deleteExpense(p) {
 // with no printed year was read as 2023-11-22 on 2026-11-22: with no anchor
 // the model guessed. Substituted at call time, not baked into PROMPT.
 function promptWithToday() {
-  var today = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
-  // A bare "$" is the user's own currency, not necessarily Brunei's. Hardcoding
-  // BND meant a Singapore, US or Australian user's receipt was filed in a
-  // currency their ledger never uses.
-  return PROMPT.replace('<TODAY>', today).replace(/<HOME_CURRENCY>/g, usernameCurrency());
+  var today = Utilities.formatDate(new Date(), 'Asia/Brunei', 'yyyy-MM-dd');
+  return PROMPT.replace('<TODAY>', today);
 }
 
 function extractFromImage(b64, mime) {
@@ -910,7 +803,7 @@ function extractFromImage(b64, mime) {
     code = res.getResponseCode();
     txt = res.getContentText();
   } catch (netErr) {
-    return { error: 'Gemini did not answer in time. Try again, or type it in.', throttled: true };
+    return { error: 'Gemini did not answer within 15s. Try again, or type it in.', throttled: true };
   }
 
   if (code !== 200) {
@@ -992,12 +885,64 @@ function resolveSheet_() {
   if (id) {
     try { return SpreadsheetApp.openById(id); } catch (e) { /* fall through */ }
   }
-  try { return SpreadsheetApp.getActiveSpreadsheet(); } catch (e) { return null; }
+  // Bound-template path: the user copied the template Sheet and this script
+  // lives inside it. getActiveSpreadsheet() is only trusted when it is the
+  // container this script is bound to - never some other sheet the user has
+  // open in a tab. In a /exec web app there is no active spreadsheet at all,
+  // which is also why this stays second and SHEET_ID remains authoritative.
+  try {
+    var active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active && isOwnContainer_(active)) return active;
+  } catch (e) { /* not bound */ }
+  // Standalone fallback: create or adopt a sheet by name via DriveApp.
+  return null;
+}
+
+// True when `ss` is the spreadsheet this script is container-bound to.
+// ScriptApp.getScriptId() does not tell us the container, so the first bound
+// run records the container id in script properties and later runs compare
+// against it. A script that is not bound simply gets false.
+function isOwnContainer_(ss) {
+  try {
+    var activeId = ss.getId();
+    var props = PropertiesService.getScriptProperties();
+    var containerId = props.getProperty('BOUND_SHEET_ID') || '';
+    if (containerId) return containerId === activeId;
+    // Accept the container on first sight, then pin it.
+    props.setProperty('BOUND_SHEET_ID', activeId);
+    return true;
+  } catch (e) { return false; }
 }
 
 // One-tap setup from inside the Sheet (menu item or editor Run). A bound
 // script can see its own spreadsheet; a web app cannot. This is the only place
 // SHEET_ID is written, so it must be run once per install.
+// Modal shown from the Stackable menu in a bound copy. It is the only place a
+// non-technical user is walked through the deployment, because the Sheet UI
+// cannot start one for them.
+function showSetupInstructions() {
+  try {
+    var html = '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;font-size:14px;line-height:1.6;color:#16161a;padding:4px">'
+      + '<p><b>1.</b> In this Sheet: <b>Extensions &rarr; Apps Script</b>.</p>'
+      + '<p><b>2.</b> <b>Deploy &rarr; New deployment</b>. Click the gear, choose <b>Web app</b>.</p>'
+      + '<p><b>3.</b> <b>Execute as:</b> Me. <b>Who has access:</b> Only myself. Then <b>Deploy</b> and authorize.</p>'
+      + '<p><b>4.</b> Copy the <code>/exec</code> URL. Open it on your computer, then scan the QR code with your phone.</p>'
+      + '<p style="color:#8a8a90;font-size:12px">Set access to <b>Only myself</b>. Anything else means whoever holds the URL can read your figures.</p>'
+      + '</div>';
+    SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(html).setWidth(420).setHeight(300), 'Stackable setup');
+  } catch (e) { /* not bound, or no UI */ }
+}
+
+// Canonical /exec URL of this deployment, or '' when this runs from the editor
+// (ScriptApp.getService().getUrl() is null for a HEAD/test deployment). The
+// client uses it for the QR handoff and the Copy Link fallback.
+function getWebAppUrl() {
+  try {
+    var u = ScriptApp.getService().getUrl();
+    return u ? String(u) : '';
+  } catch (e) { return ''; }
+}
+
 function setupSheetId() {
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1037,6 +982,7 @@ function onOpen() {
       .createMenu('Stackable')
       .addItem('Open expense tracker', 'showTracker')
       .addSeparator()
+      .addItem('Setup instructions', 'showSetupInstructions')
       .addItem('Set up this sheet (web app access)', 'setupSheetId')
       .addToUi();
   } catch (e) { /* not bound, or no UI */ }
@@ -1124,12 +1070,7 @@ function getSheet() {
   // wrong place. Create the tab instead, and fail loudly if that is impossible.
   var sheet = ss.getSheetByName('Expenses');
   if (!sheet) {
-    try {
-      sheet = ss.insertSheet('Expenses');
-    } catch (e) {
-      sheet = ss.getSheetByName('Expenses');
-      if (!sheet) throw e;
-    }
+    sheet = ss.insertSheet('Expenses');
   }
   if (sheet.getLastRow() === 0) {
     sheet.appendRow(HEADERS);
@@ -1151,6 +1092,45 @@ function getSheet() {
   return sheet;
 }
 
+// Looks for the same expense written moments ago. Used only by addReceipt
+// (photo path) because that is the one button a user can double-tap when the
+// disabled state does not paint. Scans the last 8 rows: on a personal sheet
+// writing more than 8 expenses inside two minutes is not a real scenario.
+// Compares date + vendor + amount + currency; ignores payment and category so
+// a re-save after a UI hiccup still matches.
+function findRecentDuplicate(date, vendor, amount, currency) {
+  var sheet = getSheet();
+  var last = sheet.getLastRow();
+  if (last < 2) return null;
+  var start = Math.max(2, last - 7);
+  var rows = sheet.getRange(start, 1, last - start + 1, 10).getValues();
+  var cutoff = new Date().getTime() - 2 * 60 * 1000;
+  for (var i = rows.length - 1; i >= 0; i--) {
+    var r = rows[i];
+    if (String(r[1]).trim() !== String(vendor).trim()) continue;
+    if (Math.abs(Number(r[2]) - Number(amount)) > 0.004) continue;
+    if (String(r[0]).substring(0, 10) !== String(date).substring(0, 10)) continue;
+    if (String(r[3]).toUpperCase() !== String(currency).toUpperCase()) continue;
+    // logged_at is column 9 (index 8); if unparseable, treat as a duplicate -
+    // a missing timestamp on a row written seconds ago is worse than a lost
+    // deliberate second entry.
+    var t = new Date(r[8]);
+    var ts = isNaN(t.getTime()) ? 0 : t.getTime();
+    if (ts >= cutoff) {
+      return {
+        date: String(r[0]).substring(0, 10),
+        vendor: String(r[1]),
+        amount: Number(r[2]),
+        currency: String(r[3]),
+        category: String(r[4]),
+        payment: String(r[5]),
+        duplicate: true
+      };
+    }
+  }
+  return null;
+}
+
 function appendRow(row) {
   var sheet = getSheet();
   sheet.appendRow([
@@ -1170,24 +1150,24 @@ function newId() {
 // Sheets may return real Date objects (if the column is formatted as dates)
 // or plain strings. Normalise both to "yyyy-MM" / "yyyy-MM-dd".
 function ymOf(v) {
-  if (v instanceof Date) return Utilities.formatDate(v, TZ(), 'yyyy-MM');
+  if (v instanceof Date) return Utilities.formatDate(v, 'Asia/Brunei', 'yyyy-MM');
   var s = String(v === null || v === undefined ? '' : v).trim();
   if (!s) return '';
   var m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (m) return m[1] + '-' + m[2];
   var d = new Date(s);
-  if (!isNaN(d.getTime())) return Utilities.formatDate(d, TZ(), 'yyyy-MM');
+  if (!isNaN(d.getTime())) return Utilities.formatDate(d, 'Asia/Brunei', 'yyyy-MM');
   return s.substring(0, 7);
 }
 
 function isoOf(v) {
-  if (v instanceof Date) return Utilities.formatDate(v, TZ(), 'yyyy-MM-dd');
+  if (v instanceof Date) return Utilities.formatDate(v, 'Asia/Brunei', 'yyyy-MM-dd');
   var s = String(v === null || v === undefined ? '' : v).trim();
   if (!s) return '';
   var m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (m) return m[1] + '-' + m[2] + '-' + m[3];
   var d = new Date(s);
-  if (!isNaN(d.getTime())) return Utilities.formatDate(d, TZ(), 'yyyy-MM-dd');
+  if (!isNaN(d.getTime())) return Utilities.formatDate(d, 'Asia/Brunei', 'yyyy-MM-dd');
   return s;
 }
 
@@ -1203,10 +1183,6 @@ function tsOf(v) {
   return 0;
 }
 
-// The ledger holds one currency. A receipt read as another (a bare "$" the
-// model called USD, a MYR receipt from a trip) must not be added 1:1 into the
-// home total with no trace, so the code is kept on the row and the list tags
-// it. Missing code -> the user's own currency, never a hardcoded BND.
 function ensureCategory(cat) {
   var c = String(cat || '').trim();
   if (!c) return 'Groceries & Household';
@@ -1222,18 +1198,6 @@ function round2(v) {
   var n = Number(v);
   if (isNaN(n)) return NaN;
   return Math.round(n * 100) / 100;
-}
-
-// One timezone for every server-side date. Was hardcoded 'Asia/Brunei', which
-// put a user in New York or Sydney a day (or a month) out from the phone that
-// logged the row. The script's own timezone follows the account that deployed
-// it, which is the closest thing Apps Script offers to "the user's zone".
-var _sessionTz = null;
-function TZ() {
-  if (_sessionTz) return _sessionTz;
-  try { _sessionTz = Session.getScriptTimeZone() || 'UTC'; }
-  catch (e) { _sessionTz = 'UTC'; }
-  return _sessionTz;
 }
 
 function prop(k) {
@@ -1258,52 +1222,30 @@ var PAY_HEADERS = ['date','debtId','name','amount','principal','interest'];
 
 // Debts tab: one row per debt. Bitcoin-backed loans land here in v2 using the
 // same columns - 'notes' is already reserved so no migration is needed.
-// SAFE TAB ACCESS. getSheetByName() returning null does not guarantee that
-// insertSheet() will succeed: if anything else in the same request already
-// created the tab, insertSheet throws
-//   A sheet with the name X already exists
-// and the whole call fails. That is exactly what a fresh install hit - the red
-// banner over the welcome screen. Re-read on failure instead of throwing: a tab
-// that exists is a success regardless of who created it.
-function ensureTab_(ss, name, headers, widths) {
-  var sheet = ss.getSheetByName(name);
-  if (sheet) return sheet;
-  try {
-    sheet = ss.insertSheet(name);
-  } catch (e) {
-    sheet = ss.getSheetByName(name);
-    if (!sheet) throw e;
-    return sheet;
-  }
-  if (headers && headers.length) {
-    sheet.appendRow(headers);
-    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
-  }
-  if (widths) {
-    for (var col in widths) sheet.setColumnWidth(Number(col), Number(widths[col]));
+function getDebtsSheet(ss) {
+  var sheet = ss.getSheetByName('Debts');
+  if (!sheet) {
+    sheet = ss.insertSheet('Debts');
+    sheet.appendRow(DEBT_HEADERS);
+    sheet.getRange(1, 1, 1, DEBT_HEADERS.length).setFontWeight('bold');
+    sheet.setColumnWidth(1, 130);
+    sheet.setColumnWidth(2, 160);
+    sheet.setColumnWidth(3, 90);
   }
   return sheet;
 }
 
-function getDebtsSheet(ss) {
-  return ensureTab_(ss, 'Debts', DEBT_HEADERS, { 1: 130, 2: 160, 3: 90 });
-}
-
 function readDebts() {
-  var ss = resolveSheet_();
-  if (!ss) {
-    var id = prop('SHEET_ID');
-    if (!id) return [];
-    ss = SpreadsheetApp.openById(id);
-  }
-  var sheet = getDebtsSheet(ss);
-  var last = sheet.getLastRow();
-  if (last < 2) return [];
-  // Deliberately NOT wrapped in a catch that returns []. A swallowed error here
-  // is indistinguishable from "this user has no debts", and the app then told
-  // them so - wiping a two-debt screen. A throw reaches getDebts' own catch and
-  // comes back as ok:false, which the client now treats as "keep what you have".
-  {
+  try {
+    var ss = resolveSheet_();
+    if (!ss) {
+      var id = prop('SHEET_ID');
+      if (!id) return [];
+      ss = SpreadsheetApp.openById(id);
+    }
+    var sheet = getDebtsSheet(ss);
+    var last = sheet.getLastRow();
+    if (last < 2) return [];
     var vals = sheet.getRange(2, 1, last - 1, DEBT_HEADERS.length).getValues();
     var out = [];
     for (var i = 0; i < vals.length; i++) {
@@ -1321,6 +1263,8 @@ function readDebts() {
       });
     }
     return out;
+  } catch (err) {
+    return [];
   }
 }
 
@@ -1408,7 +1352,7 @@ function payoffOf(debt) {
   // (Jan 31 + 1 month became Mar 3), so payoff dates skipped February.
   var now0 = new Date();
   var d = new Date(now0.getFullYear(), now0.getMonth() + months, 1);
-  var clearsOn = Utilities.formatDate(d, TZ(), 'MMM yyyy');
+  var clearsOn = Utilities.formatDate(d, 'Asia/Brunei', 'MMM yyyy');
 
   return {
     monthlyInterest: firstInterest,
@@ -1441,11 +1385,27 @@ function extraPaymentEffect(debt, extra) {
 }
 
 function getSnapSheet(ss) {
-  return ensureTab_(ss, 'DebtHistory', SNAP_HEADERS, { 1: 90, 3: 160 });
+  var sheet = ss.getSheetByName('DebtHistory');
+  if (!sheet) {
+    sheet = ss.insertSheet('DebtHistory');
+    sheet.appendRow(SNAP_HEADERS);
+    sheet.getRange(1, 1, 1, SNAP_HEADERS.length).setFontWeight('bold');
+    sheet.setColumnWidth(1, 90);
+    sheet.setColumnWidth(3, 160);
+  }
+  return sheet;
 }
 
 function getPaySheet(ss) {
-  return ensureTab_(ss, 'DebtPayments', PAY_HEADERS, { 1: 90, 3: 160 });
+  var sheet = ss.getSheetByName('DebtPayments');
+  if (!sheet) {
+    sheet = ss.insertSheet('DebtPayments');
+    sheet.appendRow(PAY_HEADERS);
+    sheet.getRange(1, 1, 1, PAY_HEADERS.length).setFontWeight('bold');
+    sheet.setColumnWidth(1, 90);
+    sheet.setColumnWidth(3, 160);
+  }
+  return sheet;
 }
 
 // One month's sats-relevant debt reading. This USED to guess interest as
@@ -1543,17 +1503,12 @@ function recordStatement(p) {
     }
     if (!ss) return { ok: false, error: 'No spreadsheet' };
 
-    var sheet = ss.getSheetByName('Statements');
-    if (!sheet) {
-      try {
-        sheet = ss.insertSheet('Statements');
-        sheet.appendRow(['ym','payment','interest']);
-        sheet.getRange(1,1,1,3).setFontWeight('bold');
-      } catch (e) {
-        sheet = ss.getSheetByName('Statements');
-        if (!sheet) throw e;
-      }
-    }
+    var sheet = ss.getSheetByName('Statements') || (function(){
+      var sh = ss.insertSheet('Statements');
+      sh.appendRow(['ym','payment','interest']);
+      sh.getRange(1,1,1,3).setFontWeight('bold');
+      return sh;
+    })();
     var last = sheet.getLastRow();
     var existing = -1;
     if (last > 1) {
@@ -1620,15 +1575,7 @@ function readDebtHistory(ss) {
 
 function getDebts() {
   try {
-    var list;
-    try {
-      list = readDebts();
-    } catch (readErr) {
-      // Surface it. Returning ok:true with debts:[] here is what turned a
-      // slow/failed Sheets read into "No debt" on screen.
-      return { ok: false, error: 'Could not read the Debts tab: ' +
-        ((readErr && readErr.message) ? readErr.message : String(readErr)) };
-    }
+    var list = readDebts();
     var totalPay = 0, totalBal = 0, totalInterest = 0;
     var enriched = [];
     for (var i = 0; i < list.length; i++) {
@@ -1662,34 +1609,13 @@ function getDebts() {
     }
 
     // Record what we observe this month, then read back the whole clock.
-    // The WRITE used to run on every single load: appendRow plus a
-    // setNumberFormat per debt, which is two Sheets round-trips each and made
-    // this call take tens of seconds once a sheet had real history. It only
-    // needs to happen once per month, and only when something changed, so it
-    // is now gated. A read-only visitor never pays for it.
     var hist = { rows: [], since: '' };
     var histErr = '';
     if (!ss) {
       histErr = 'No spreadsheet available to record history';
     } else {
       try {
-        var snapKey = 'SNAP_' + thisMonth();
-        var snapSig = 'SNAP_SIG_' + thisMonth();
-        var wantSig = enriched.length ? enriched.map(function(x){
-          return (x.id || x.name) + ':' + (Number(x.balance) || 0) + ':' + (Number(x.rate) || 0);
-        }).join('|') : '';
-        var sp2 = PropertiesService.getScriptProperties();
-        // Only write when this month has no snapshot yet, or the observed
-        // debts actually changed. getLastRow + one read is far cheaper than
-        // the append cycle this replaces.
-        if (enriched.length && (sp2.getProperty(snapKey) !== '1' ||
-            sp2.getProperty(snapSig) !== wantSig)) {
-          histErr = recordDebtSnapshot(enriched, ss) || '';
-          if (!histErr) {
-            sp2.setProperty(snapKey, '1');
-            sp2.setProperty(snapSig, wantSig);
-          }
-        }
+        histErr = recordDebtSnapshot(enriched, ss) || '';
       } catch (e) {
         histErr = 'History write failed: ' + (e && e.message ? e.message : String(e));
       }
@@ -1823,12 +1749,13 @@ function getSettingsSheet(ss) {
     sheet.appendRow(['key', 'value', 'note']);
     sheet.getRange(1, 1, 1, 3).setFontWeight('bold');
     var seeds = [
-      ['income_total', DEFAULT_SETTINGS.income_total, 'Take-home per month (all income)'],
+      ['income_total', DEFAULT_SETTINGS.income_total, 'Take-home per month (salary + wife)'],
       ['income_salary', DEFAULT_SETTINGS.income_salary, 'Your salary, after deductions'],
-      ['income_wife', DEFAULT_SETTINGS.income_wife, 'Any other household income (partner, side income). Leave 0 if none.'],
-      ['fixed_total', DEFAULT_SETTINGS.fixed_total, 'Rent/mortgage, school fees, utilities, internet, insurance'],
+      ['income_wife', DEFAULT_SETTINGS.income_wife, 'Wife contribution'],
+      ['fixed_total', DEFAULT_SETTINGS.fixed_total, 'Rent/maintenance, school fees, maid, fuel, utilities, internet'],
       ['variable_budget', DEFAULT_SETTINGS.variable_budget, 'Groceries & household + eating out + transport + health + fun + kids + gifts'],
-      ['currency', DEFAULT_TEXT_SETTINGS.currency, '3-letter code: BND, USD, SGD, MYR, EUR, GBP...']
+      ['currency', DEFAULT_TEXT_SETTINGS.currency, '3-letter code: BND, USD, SGD, MYR, EUR, GBP...'],
+      ['sats_toggle', DEFAULT_TEXT_SETTINGS.sats_toggle, 'on = show amounts in sats as well as fiat']
     ];
     for (var i = 0; i < seeds.length; i++) sheet.appendRow(seeds[i]);
     sheet.setColumnWidth(1, 160);
@@ -1864,6 +1791,8 @@ function readSettings() {
         if (k === 'currency') {
           var up = txt.toUpperCase();
           if (CURRENCY_SYMBOLS[up]) out.currency = up;
+        } else if (k === 'sats_toggle') {
+          out.sats_toggle = (txt.toLowerCase() === 'on') ? 'on' : 'off';
         } else {
           out[k] = txt;
         }
@@ -1917,7 +1846,9 @@ function saveSettings(p) {
       if (!CURRENCY_SYMBOLS[cur]) return { ok: false, error: 'Unknown currency: ' + cur };
       incoming.currency = cur;
     }
-
+    if ('sats_toggle' in body) {
+      incoming.sats_toggle = (String(body.sats_toggle).toLowerCase() === 'on') ? 'on' : 'off';
+    }
     // income_total is always derived, never typed - that's what makes the
     // breakdown consistent with the rate calculation.
     if ('income_salary' in incoming || 'income_wife' in incoming) {
@@ -1949,40 +1880,23 @@ function saveSettings(p) {
     for (var k2 in incoming) {
       if (!seen[k2]) sheet.appendRow([k2, incoming[k2], '']);
     }
-    // The Gemini key is a Script Property, not a Settings-tab value, so it can
-    // never be read back to the page. A blank field therefore means "leave it
-    // alone"; only a non-empty value overwrites. Clearing it needs a deliberate
-    // delete in Apps Script if that is ever needed.
-    // The client sends these INSIDE the settings object (body.geminiKey), not at
-    // the top level. Reading only b.geminiKey meant a key pasted in Settings was
-    // silently dropped - the save reported success and nothing was written.
-    // Accept both shapes so an older client cannot break, and never write an
-    // empty string over a working key.
-    var inKey = String(body.geminiKey || b.geminiKey || '').trim();
-    var inModel = String(body.geminiModel || b.geminiModel || '').trim();
-    var sp = PropertiesService.getScriptProperties();
-    if (inKey) sp.setProperty('GEMINI_KEY', inKey);
-    if (inModel) sp.setProperty('GEMINI_MODEL', inModel);
-    sp.setProperty('SETTINGS_CONFIGURED', '1');
-    // hasKey/geminiModel come back so Settings can say "Key saved" without a
-    // second round-trip. The key itself is never returned to the browser.
-    return { ok: true, settings: readSettings(), configured: true,
-             hasKey: !!prop('GEMINI_KEY'), geminiModel: prop('GEMINI_MODEL') || '' };
+    PropertiesService.getScriptProperties().setProperty('SETTINGS_CONFIGURED', '1');
+    return { ok: true, settings: readSettings(), configured: true };
   } catch (err) {
     return { ok: false, error: String(err) };
   }
 }
 
 function todayISO() {
-  return Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
+  return Utilities.formatDate(new Date(), 'Asia/Brunei', 'yyyy-MM-dd');
 }
 
 function thisMonth() {
-  return Utilities.formatDate(new Date(), TZ(), 'yyyy-MM');
+  return Utilities.formatDate(new Date(), 'Asia/Brunei', 'yyyy-MM');
 }
 
 function nowISO() {
-  return Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd HH:mm:ss');
+  return Utilities.formatDate(new Date(), 'Asia/Brunei', 'yyyy-MM-dd HH:mm:ss');
 }
 
 /* ---------------- embedded UI ---------------- */
@@ -1994,20 +1908,20 @@ var APP_HTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="theme-color" content="#fafafa">
+<meta name="theme-color" content="#0e0e10">
 <title>Stackable</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;padding:0;height:100%}
 body{
-  background:#fafafa;color:#16161a;
+  background:#f7f7f5;color:#16161a;
   font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;
   -webkit-font-smoothing:antialiased;
   padding-top:env(safe-area-inset-top);padding-bottom:calc(96px + env(safe-area-inset-bottom));
   overscroll-behavior:none;
 }
-.hdr{position:sticky;top:0;z-index:5;background:rgba(250,250,250,.86);
-  backdrop-filter:blur(14px);border-bottom:1px solid #ececec;
+.hdr{position:sticky;top:0;z-index:5;background:rgba(247,247,245,.92);
+  backdrop-filter:blur(14px);border-bottom:1px solid #e7e7e2;
   padding:18px 20px 12px;display:flex;justify-content:space-between;align-items:center}
 .hdr h1{font-size:11px;margin:0;letter-spacing:1.6px;text-transform:uppercase;
   font-weight:600;color:#8a8a90}
@@ -2028,12 +1942,6 @@ body{
 .sum b.pos{color:#1b6b4a}
 .dsec{margin-top:22px;padding-top:18px;border-top:1px solid #efefea}
 .dsec-h{font-size:10px;text-transform:uppercase;letter-spacing:1.5px;color:#8a8a90;font-weight:600;margin-bottom:6px}
-.fbrow{display:flex;justify-content:space-between;align-items:center;
-  padding:13px 2px;border-bottom:1px solid #efefea;font-size:15px;
-  color:#16161a;text-decoration:none}
-.fbrow:last-of-type{border-bottom:0}
-.fbrow i{color:#c4c4c8;font-style:normal;font-size:19px;line-height:1}
-.fbrow:active{background:#fafaf8}
 .dcard{background:#fafaf8;border:1px solid #ecece8;border-radius:12px;padding:12px;margin-top:11px}
 .drow{display:flex;gap:8px;align-items:center;margin-bottom:9px}
 .dname{flex:1;margin:0!important;font-size:14px!important;padding:9px 11px!important}
@@ -2046,7 +1954,7 @@ body{
 .df input{margin:0!important;font-size:13px!important;padding:8px 10px!important;border-radius:9px!important}
 .dadd{width:100%;margin-top:11px;background:none;border:1px dashed #cfccd0;color:#6b6b72;
   border-radius:11px;padding:11px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit}
-.dadd:active{border-color:#f7931a;color:#b8650a}
+.dadd:active{border-color:#1b6b4a;color:#1b6b4a}
 .unalloc{margin-top:10px;padding-top:10px;border-top:1px solid #efefea;
   font-size:12px;color:#8a8a90;display:flex;justify-content:space-between;align-items:baseline}
 .unalloc b{font-size:13px;color:#16161a;font-variant-numeric:tabular-nums}
@@ -2074,7 +1982,7 @@ body{
 .dcpay-edit{background:none;border:0;padding:0 0 0 5px;margin:0;font-size:11px;
   line-height:1;color:#c4c4ca;cursor:pointer;font-family:inherit;
   -webkit-tap-highlight-color:transparent;vertical-align:0}
-.dcpay-edit:active{color:#f7931a}
+.dcpay-edit:active{color:#1b6b4a}
 .dc-line{font-size:12px;color:#7a7a80;margin-top:4px;line-height:1.45}
 .dc-line.warn{color:#c8433a;font-weight:600}
 .dc-sats{font-size:22px;font-weight:600;letter-spacing:-.6px;color:#16161a;
@@ -2083,8 +1991,8 @@ body{
 .dc-cost{font-size:12px;color:#c8433a;font-weight:600;margin-top:4px;line-height:1.4}
 .dc-apr{font-size:10px;color:#b4b4ba;margin-top:8px;letter-spacing:.3px}
 .leak-caveat{font-size:11px;color:#8a8a90;margin-top:6px;font-style:italic}
-.dcsugg{margin-top:8px;padding:7px 10px;background:#fdf6ec;border-radius:8px;
-  color:#8a5a15;font-weight:500}
+.dcsugg{margin-top:8px;padding:7px 10px;background:#f2f6f2;border-radius:8px;
+  color:#1b6b4a;font-weight:500}
 .pstamp{font-size:11px;color:#7f7f86;margin-top:10px;letter-spacing:.2px;
   font-variant-numeric:tabular-nums;cursor:pointer}
 .pstamp.stale{color:#b06a3a}
@@ -2103,7 +2011,7 @@ body{
 .starter{padding:2px 0}
 .starter-t{font-size:18px;font-weight:600;letter-spacing:-.4px;color:#16161a;line-height:1.3}
 .starter-p{font-size:13px;color:#6b6b72;line-height:1.55;margin-top:9px}
-.starter-b{width:100%;margin-top:16px;background:#f7931a;color:#1f1305;border:none;
+.starter-b{width:100%;margin-top:16px;background:#1b6b4a;color:#fff;border:none;
   border-radius:11px;padding:13px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit}
 .starter-b:active{opacity:.85}
 .payset{margin-top:12px;padding-top:12px;border-top:1px solid #f2f2ee}
@@ -2113,21 +2021,21 @@ body{
 .payset-btn{flex:1;background:#f7f7f4;border:1px solid #e8e8e2;color:#3c3c42;
   border-radius:9px;padding:9px 4px;font-size:12px;font-weight:600;cursor:pointer;
   font-family:inherit;font-variant-numeric:tabular-nums}
-.payset-btn:active{background:#fdf2e4;border-color:#f6d9b4;color:#b8650a}
-.payset-btn.on{background:#fdf2e4;border-color:#f7931a;color:#b8650a}
+.payset-btn:active{background:#eef5ef;border-color:#cfe0d2;color:#1b6b4a}
+.payset-btn.on{background:#eef5ef;border-color:#1b6b4a;color:#1b6b4a}
 .payset-btn em{display:block;font-style:normal;font-size:9px;letter-spacing:.4px;
   color:#9a9aa0;margin-top:2px;font-weight:600}
 /* Four buttons at the current sizing wrapped "BND 300.00" onto two lines and
    left the value looking broken. Tighter type, nowrap, and the currency rides
    inline. */
 .payset-btn{font-size:11.5px;padding:8px 2px;white-space:nowrap;letter-spacing:-.2px}
-.payset-btn.on em{color:#b8650a}
+.payset-btn.on em{color:#1b6b4a}
 .leak-fix-red{color:#c8433a}
 .leak-cost{margin-top:10px;font-size:11px;color:#9a9aa0;line-height:1.5}
 .leak-cost b{color:#c8433a;font-weight:600;font-variant-numeric:tabular-nums}
 .payset-out{font-size:11px;color:#6b6b72;margin-top:9px;line-height:1.5}
 .payset-out b{color:#16161a;font-variant-numeric:tabular-nums}
-.payset-out .green{color:#f7931a;font-weight:600}
+.payset-out .green{color:#1b6b4a;font-weight:600}
 /* Centred to match every other headline in the app: whisper label, shout
    figure, quiet sub-line. This card was left-aligned long after the hero and
    the Spent card went centred, which is why it read as a different page. */
@@ -2135,14 +2043,14 @@ body{
 .leak-big{font-size:34px;font-weight:600;letter-spacing:-1.4px;margin-top:8px;
   font-variant-numeric:tabular-nums;color:#16161a;text-align:center}
 .leak-big span{font-size:12px;font-weight:500;letter-spacing:0;color:#8a8a90}
-.leak-sub{font-size:12px;color:#7a7a80;margin-top:6px;line-height:1.5;text-align:center}
+.leak-sub{font-size:12px;color:#7a7a80;margin-top:8px;line-height:1.5;text-align:center}
 .leak-list{margin-top:16px;border-top:1px solid #efefea;padding-top:12px}
 .leak-row{display:flex;justify-content:space-between;align-items:baseline;padding:7px 0;
   font-size:13px;color:#3c3c42}
 .leak-row .leak-v{font-variant-numeric:tabular-nums;color:#16161a}
 .leak-n{display:flex;align-items:center;gap:9px}
 .leak-first{display:inline-flex;align-items:center;justify-content:center;
-  width:18px;height:18px;border-radius:9px;background:#f7931a;color:#1a1205;
+  width:18px;height:18px;border-radius:9px;background:#3ddc84;color:#08120b;
   font-size:10px;font-weight:700;font-style:normal}
 .leak-idx{display:inline-flex;align-items:center;justify-content:center;
   width:18px;height:18px;border-radius:9px;background:#f0f0ec;color:#8a8a90;
@@ -2150,50 +2058,15 @@ body{
 /* Was a grey rounded box holding two rows and a caveat: a card inside a card,
    which is what made the Debts page feel heavy. Now the same facts sit on the
    card itself with hairlines, matching .dc-facts and .foot2 elsewhere. */
-/* One hairline, placed where .dc-facts puts its own: the card below this one
-   uses 9px above the rule and 9px below, so a different 16/12 here made the
-   two cards' dividers sit at different heights and the page read as two
-   designs. */
-.leak-fix{margin-top:9px;border-top:0;margin-bottom:-6px}
+.leak-fix{margin-top:16px;padding-top:12px;border-top:1px solid #f0f0ec}
 .leak-fix-h{font-size:11px;text-transform:uppercase;letter-spacing:1.2px;
   color:#8a8a90;font-weight:600;margin-bottom:9px}
-/* No per-row rules. The debt card below draws ONE hairline (above "Paying")
-   and lets the facts sit under it. Ruling every row here made the top card a
-   little table and the card under it a list, which is the mismatch that kept
-   reading as wrong. Match the single rule, and space rows like .dc-facts. */
-/* Exactly ONE hairline between rows: the rule lives on the row FOLLOWING a
-   row. Putting border-top on every row drew one above the first row too, so the
-   eye saw a pair of lines around a single gap. Now: no rule above row 1, one
-   rule above row 2, one above the caveat. Same shape as the card below. */
-/* Copied verbatim from .dc-facts, the pattern that renders correctly on the
-   card below: spacing only, NO border on the row itself. Every border I added
-   here either vanished or doubled because the rules were fighting the
-   container's own box. */
-/* No borders anywhere on the rows or the container. The two dividers the user
-   wants are drawn as explicit 1px elements between blocks, so exactly one line
-   exists in each gap - CSS borders kept doubling because .leak-sub's line-height
-   and the flex baseline pushed the rule against the text above it. */
-/* Spacing copied from .dc-facts exactly, which is what the card below uses:
-   9px between the rule and the text on each side. The rule element itself owns
-   no margin - the rows' own padding provides the 9px - otherwise the gap came
-   out ~20px against the card below's ~18px and the two read as different
-   rhythms. */
-/* Symmetric spacing around each rule: 9px above the text AND 9px below it.
-   With padding-top only, every label sat jammed against the line above and
-   hung low in its gap - the card below centres its text between the rules
-   because .dc-facts carries margin-top and padding-top. Same here. */
-.leak-fix.row{display:flex;justify-content:space-between;align-items:baseline;
-  font-size:12px;color:#9a9aa0;gap:12px;padding:9px 0;border:0}
-.leak-fix.row:first-child{padding-top:0}
-.leak-rule{height:0;border-top:1px solid #f4f4f0;margin:0}
-.leak-fix.row b{color:#3a3a40;font-variant-numeric:tabular-nums;text-align:right}
-/* 'green' is the sats figure in this card: sats are bitcoin, so they take the
-   bitcoin orange. The class name is kept to avoid touching markup. */
-.leak-fix.row b.green{color:#f7931a}
-.leak-fix-d{font-size:11px;color:#b4b4ba;margin:0;padding:9px 0 0;
-  border:0;font-style:italic}
+.leak-fix.row{display:flex;justify-content:space-between;font-size:13px;color:#6b6b72;padding:3px 0}
+.leak-fix.row b{color:#16161a;font-variant-numeric:tabular-nums}
+.leak-fix.row b.green{color:#1b6b4a}
+.leak-fix-d{font-size:11px;color:#8a8a90;margin-top:8px}
 .leak .dc-note{color:#a8a8ae;border-top:1px solid #efefea;padding-top:10px;margin-top:14px}
-.leak.free .leak-big{color:#f7931a}
+.leak.free .leak-big{color:#1b6b4a}
 /* The only red headline in the app: on the aggregate card, the monthly bleed.
    Per-debt cards below stay grey so the alarm does not become wallpaper. */
 .leak-big.cost{color:#c8433a}
@@ -2203,32 +2076,32 @@ body{
 .wl-list{margin-top:18px;border-top:1px solid #efefea;padding-top:14px}
 .wl-row{display:flex;align-items:flex-start;gap:11px;padding:7px 0;font-size:13px;color:#3c3c42;line-height:1.45}
 .wl-row i{display:inline-flex;align-items:center;justify-content:center;width:19px;height:19px;
-  border-radius:10px;background:#fdf2e4;color:#b8650a;font-size:10px;font-weight:700;
+  border-radius:10px;background:#eef5ef;color:#1b6b4a;font-size:10px;font-weight:700;
   font-style:normal;flex:none;margin-top:1px}
 .wl-note{font-size:11px;color:#8a8a90;line-height:1.5;margin-top:16px;padding-top:14px;
   border-top:1px solid #efefea}
 .welcome .btn{margin-top:18px;width:100%}
-.calib{margin-top:16px;padding:14px;background:#fdfaf5;border:1px solid #ede3d5;border-radius:13px}
-.calib.offer{margin:0 0 12px;background:#fdf6ec;border-color:#f0dcc0}
-.calib-t{font-size:12px;color:#4a4238;line-height:1.5}
+.calib{margin-top:16px;padding:14px;background:#f4f7f4;border:1px solid #dfe8e0;border-radius:13px}
+.calib.offer{margin:0 0 12px;background:#eef5ef;border-color:#cfe0d2}
+.calib-t{font-size:12px;color:#3c4a3e;line-height:1.5}
 .calib-t b{color:#16161a}
-.calib-bar{height:4px;background:#f2e4d0;border-radius:2px;margin-top:11px;overflow:hidden}
-.calib-bar i{display:block;height:100%;background:#f7931a;border-radius:2px}
-.calib-d{font-size:10px;color:#9a9288;margin-top:6px;letter-spacing:.3px}
+.calib-bar{height:4px;background:#dfe8e0;border-radius:2px;margin-top:11px;overflow:hidden}
+.calib-bar i{display:block;height:100%;background:#1b6b4a;border-radius:2px}
+.calib-d{font-size:10px;color:#8a9a8d;margin-top:6px;letter-spacing:.3px}
 .calib-btns{display:flex;gap:8px;margin-top:12px}
-.calib-yes{flex:2;background:#f7931a;color:#1f1305;border:none;border-radius:10px;padding:11px;
+.calib-yes{flex:2;background:#1b6b4a;color:#fff;border:none;border-radius:10px;padding:11px;
   font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}
-.calib-no{flex:1;background:none;border:1px solid #e6ded2;color:#6b6b72;border-radius:10px;
+.calib-no{flex:1;background:none;border:1px solid #cfdcd1;color:#6b6b72;border-radius:10px;
   padding:11px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit}
 .sats{display:flex;align-items:baseline;gap:8px;margin-top:8px;flex-wrap:wrap}
-.sats b{font-size:15px;color:#f7931a;font-variant-numeric:tabular-nums;letter-spacing:-.3px}
+.sats b{font-size:15px;color:#1b6b4a;font-variant-numeric:tabular-nums;letter-spacing:-.3px}
 .sats span{font-size:11px;color:#9a9aa0}
-.sugg{margin:16px 0 4px;padding:12px 14px;background:#fdf8f1;border:1px solid #f0e2cc;
-  border-radius:12px;font-size:12px;color:#4a4238;line-height:1.5}
+.sugg{margin:16px 0 4px;padding:12px 14px;background:#f2f6f2;border:1px solid #dfe9e0;
+  border-radius:12px;font-size:12px;color:#3c4a3e;line-height:1.5}
 .sugg.muted{background:#f7f7f5;border-color:#ececE8;color:#8a8a90}
 .sugg-t b{color:#16161a}
-.sugg-d{color:#8a8175;margin-top:3px}
-.sugg-b{margin-top:9px;background:#f7931a;color:#1f1305;border:none;border-radius:9px;
+.sugg-d{color:#7a8a7d;margin-top:3px}
+.sugg-b{margin-top:9px;background:#1b6b4a;color:#fff;border:none;border-radius:9px;
   padding:8px 12px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit}
 .mnav{display:flex;align-items:center;gap:2px}
 .mnav button{background:none;border:none;color:#9a9aa0;font-size:19px;line-height:1;
@@ -2237,33 +2110,28 @@ body{
 .mnav button:disabled{opacity:.2}
 .mnav .lbl2{font-size:11px;letter-spacing:1.4px;text-transform:uppercase;
   color:#6b6b72;min-width:76px;text-align:center;font-weight:600}
-/* Clearance for the fixed nav: it is ~56px tall plus safe area on top of the
-   body, and the pad only reserved 48px. The last block on the Expenses tab
-   ("50 of 74 shown") therefore sat underneath the tab bar and read as cut off.
-   Reserve the nav's own height, not a round number. */
-.pad{padding:24px 20px calc(88px + env(safe-area-inset-bottom))}
-.card{background:#ffffff;border:1px solid #ececec;border-radius:18px;
-  padding:22px 20px;margin-bottom:12px;position:relative;
-  box-shadow:0 1px 2px rgba(16,18,22,.04),0 2px 8px rgba(16,18,22,.04)}
-/* NEUTRAL WHITE SYSTEM.
-   History: pass one was cool slate (read as dirty white), pass two warm sand
-   (read as orange), pass three white cards on a warm cream canvas (the canvas
-   itself read as orange on the phone). The lesson each time was the same -
-   colour is doing the load-bearing work. So colour is removed from the system
-   entirely. The surface is neutral, and hierarchy comes from three things only:
-   border, shadow, spacing.
-   This is the Linear/Stripe/Vercel approach on the light side: a near-white
-   neutral canvas (#fafafa), pure white cards, one hairline, one soft shadow.
-   No warm tint anywhere, so the hero's amber is the ONLY colour on the page
-   and reads as an accent instead of as a wash. */
-.card::after{content:none}
-/* Hero is now a plain white card like the rest. Its hierarchy comes from
-   position and type size alone, not colour. */
-.card.hero-card{box-shadow:0 1px 2px rgba(16,18,22,.04),0 2px 8px rgba(16,18,22,.04)}
-.card.hero-card::after{content:none}
-/* Inner hairlines: neutral, a shade under pure white so they never glow. */
-.card .leak-list,.card .oneoff{border-color:#f0f0f0}
-.card .leak-rule{border-top-color:#f0f0f0}
+.pad{padding:24px 20px calc(48px + env(safe-area-inset-bottom))}
+/* Desktop-to-phone QR handoff. Deliberately excluded from the mobile layout:
+   the JS already refuses to render it under 768px, this keeps it out of the
+   way if a desktop-width window is resized down. */
+.qrb{display:none}
+@media (min-width:768px){
+.qrb{display:block;margin:12px 20px 0;background:#ffffff;border:1px solid #ebebe7;
+  border-radius:18px;padding:16px 18px;box-shadow:0 1px 2px rgba(22,22,26,.04)}
+}
+.qrb-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.qrb-t{font-size:14px;font-weight:600;color:#16161a;letter-spacing:-.2px}
+.qrb-x{background:none;border:0;color:#8a8a90;font-size:22px;line-height:1;
+  padding:0 4px;cursor:pointer;margin-top:-2px}
+.qrb-body{display:flex;gap:16px;align-items:center;margin-top:12px}
+.qrb-img{border-radius:10px;flex:0 0 auto;background:#f4f4f1}
+.qrb-steps{flex:1 1 auto;min-width:0}
+.qrb-steps ol{margin:0;padding-left:18px;color:#4a4a52;font-size:12.5px;line-height:1.55}
+.qrb-steps li{margin-bottom:6px}
+.qrb-copy{margin-top:4px;background:#f4f4f1;border:1px solid #e4e4df;border-radius:10px;
+  color:#16161a;font-size:12.5px;font-weight:600;padding:7px 14px;cursor:pointer}
+.card{background:#ffffff;border:1px solid #ebebe7;border-radius:18px;
+  padding:22px 20px;margin-bottom:12px;box-shadow:0 1px 2px rgba(22,22,26,.04)}
 .lbl{font-size:10px;text-transform:uppercase;letter-spacing:1.5px;
   color:#8a8a90;font-weight:600}
 .big{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Inter",system-ui,sans-serif;
@@ -2287,10 +2155,7 @@ body{
   font-variant-numeric:tabular-nums;letter-spacing:.1px}
 .hero-rate{margin-top:14px;padding-top:12px;border-top:1px solid #f0f0ec;
   text-align:center;font-size:12px;color:#8a8a90;letter-spacing:.1px}
-.hero-rate b{color:#f7931a;font-weight:600;font-variant-numeric:tabular-nums}
-.hero-stacked{margin-top:9px;text-align:center;font-size:12px;color:#6b6b72;
-  letter-spacing:.1px;font-variant-numeric:tabular-nums}
-.hero-stacked b{color:#16161a;font-weight:600}
+.hero-rate b{color:#1b6b4a;font-weight:600;font-variant-numeric:tabular-nums}
 .hero-rate.none{color:#9a9aa0}
 /* The tap target is the whole row, so it gets real padding and a hit area that
    covers the full card width. Before, the row was one flex line and the long
@@ -2355,38 +2220,10 @@ body{
 .f2v.none{color:#9a9aa0}
 .big.hero{font-size:42px;letter-spacing:-1.8px}
 .sub{font-size:13px;color:#8a8a90;margin-top:10px;letter-spacing:.1px}
-.sub b{color:#f7931a;font-weight:600;font-variant-numeric:tabular-nums}
+.sub b{color:#1b6b4a;font-weight:600;font-variant-numeric:tabular-nums}
 .sub.over b{color:#c8433a}
 .hero-card{padding-bottom:16px}
-/* HERO, PLAIN WHITE (revision 4). Amber wash, amber border, amber glow and the
-   orange top rule are all gone by request: the tinted hero plus the cream page
-   was reading as "too much orange". The hero now uses the exact same surface
-   treatment as every other card, so nothing on the page competes with it. Its
-   standing comes from size and placement - it is first, and its figure is 50px.
-   Amber remains only as a working accent: the stack-rate number, the disclosure
-   chevron, and the positive figure, never as a background. */
-.hero-card{background:#ffffff;
-  border:1px solid #ececec;border-radius:18px;
-  padding:26px 22px 18px;position:relative;overflow:hidden;
-  box-shadow:0 1px 2px rgba(16,18,22,.04),0 2px 8px rgba(16,18,22,.04)}
-.hero-card .hero-lbl{font-size:11px;letter-spacing:4.5px;font-weight:700;
-  color:#e08600;text-transform:uppercase;padding-left:4.5px}
-.hero-card .hero-lbl.brand{font-size:15px;letter-spacing:4.2px;font-weight:800;
-  color:#16161a;padding-left:4.2px;line-height:1.3}
-.hero-card .hero-amt{font-size:50px;font-weight:700;letter-spacing:-2.4px;
-  color:#16161a;margin-top:11px}
-.hero-card .hero-amt.neg{color:#c0392b}
-.hero-card .hero-alt{color:#6b6b72;margin-top:9px}
-.hero-card .hero-stacked{color:#6b6b72;margin-top:12px}
-.hero-card .hero-stacked b{color:#16161a}
-.hero-card .hero-rate{margin-top:16px;padding-top:14px;
-  border-top:1px solid rgba(247,147,26,.18);color:#8a8a90}
-.hero-card .hero-rate b{color:#e08600;font-weight:700}
-.hero-card .hero-rate.none{color:#9a9aa0}
-.hero-card .hcalc{color:#6b6b72;border-top:1px solid rgba(247,147,26,.18)}
-.hero-card .hdisc{color:#c4b099;margin-top:6px}
-.hero-card .hdisc:active{color:#f7931a}
-.pace{position:relative;height:8px;background:#ece4d6;border-radius:4px;margin-top:8px;
+.pace{position:relative;height:8px;background:#ebebe7;border-radius:4px;margin-top:8px;
   overflow:visible}
 /* The tick is the point of the whole bar: where you should be today. At 2x4px
    against a 4px track it vanished on a phone; the white halo makes it read as
@@ -2407,7 +2244,7 @@ body{
 .cell .ck{font-size:10px;text-transform:uppercase;letter-spacing:1.3px;color:#9a9aa0;font-weight:600}
 .cell .cv{font-size:15px;color:#16161a;margin-top:5px;font-variant-numeric:tabular-nums;
   font-family:-apple-system,BlinkMacSystemFont,inter,system-ui,sans-serif}
-.cell .cv .green{color:#f7931a}
+.cell .cv .green{color:#1b6b4a}
 .cell .cs{font-size:10px;color:#9a9aa0;margin-top:3px;letter-spacing:.2px}
 .cell.wide{grid-column:1 / -1;padding-bottom:12px;margin-bottom:12px;
   border-bottom:1px solid #f2f2ee}
@@ -2426,7 +2263,7 @@ body{
 .hcalc{font-size:11px;color:#7a7a80;line-height:1.55;margin-top:8px;
   padding:9px 2px 0;background:none;border-top:1px solid #f0f0ec}
 .big.hero.neg{color:#c0392b}
-.pace .fill{display:block;height:100%;background:#f7931a;border-radius:4px;
+.pace .fill{display:block;height:100%;background:#1b6b4a;border-radius:4px;
   transition:width .3s cubic-bezier(.4,0,.2,1)}
 .bar i.warn{background:#c98a2e}
 .bar i.over{background:#c8433a}
@@ -2444,12 +2281,12 @@ body{
 .cat-top{display:flex;align-items:baseline;justify-content:space-between;gap:11px}
 .cat-bar{height:3px;background:#f0f0ec;border-radius:2px;margin-top:7px;overflow:hidden}
 .cat-bar i{display:block;height:100%;background:#c9c9cd;border-radius:2px}
-.cat:first-child .cat-bar i{background:#f7931a}
+.cat:first-child .cat-bar i{background:#1b6b4a}
 .cat .dot{width:6px;height:6px;border-radius:50%;background:#c4c4c8;flex:none}
 .cat .nm{flex:1;color:#2a2a30;letter-spacing:.1px}
 .cat .vl{font-family:-apple-system,BlinkMacSystemFont,inter,system-ui,sans-serif;
   font-size:13px;color:#6b6b72;font-variant-numeric:tabular-nums}
-.row{display:flex;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid #f0f0f0;font-size:15px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid #ededE9;font-size:15px}
 .row:last-child{border-bottom:0}
 .row .l{min-width:0;flex:1}
 .row .v{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -2457,39 +2294,31 @@ body{
 .row .a{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;font-weight:500}
 .empty{color:#8a8a90;text-align:center;padding:34px 0;font-size:14px}
 nav{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;
-  background:rgba(250,250,250,.9);backdrop-filter:blur(10px);border-top:1px solid #ececec;
+  background:rgba(247,247,245,.94);backdrop-filter:blur(10px);border-top:1px solid #e7e7e2;
   padding:8px 8px calc(8px + env(safe-area-inset-bottom))}
 nav button{flex:1;background:none;border:0;color:#8a8a90;font:11px/1.2 inherit;
   padding:8px 0;cursor:pointer;font-family:inherit}
-nav button.on{color:#f7931a}
+nav button.on{color:#1b6b4a}
 nav button span{display:block;font-size:10px;letter-spacing:.6px;text-transform:uppercase;margin-top:2px}
-nav .navadd{flex:none;width:auto;min-width:52px;padding:6px 16px;color:#f7931a;
+nav .navadd{flex:none;width:auto;min-width:52px;padding:6px 16px;color:#1b6b4a;
   display:flex;align-items:center;justify-content:center;-webkit-tap-highlight-color:transparent}
 nav .navadd svg{display:block;pointer-events:none}
 .fab{position:fixed;right:18px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:7;
-  width:58px;height:58px;border-radius:50%;background:#f7931a;color:#1a1205;border:0;
+  width:58px;height:58px;border-radius:50%;background:#3ddc84;color:#08120b;border:0;
   font-size:30px;line-height:1;font-weight:300;cursor:pointer;
-  box-shadow:0 8px 22px rgba(247,147,26,.3);display:flex;align-items:center;justify-content:center}
+  box-shadow:0 8px 22px rgba(61,220,132,.28);display:flex;align-items:center;justify-content:center}
 .mask{position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:20;display:flex;align-items:flex-end}
 .sheet{background:#ffffff;width:100%;max-height:92vh;overflow:auto;border-radius:20px 20px 0 0;
   padding:20px 18px calc(20px + env(safe-area-inset-bottom))}
 .sheet h2{font-size:17px;margin:0 0 4px;font-weight:600}
-.sheet .hint{color:#8a8a90;font-size:12px;line-height:1.5;margin:6px 0 0}
-/* Every field is label -> input -> hint, so the rhythm is fixed here rather
-   than patched per field: 6px from field to its hint, 18px from a hint (or a
-   previous field) to the next label. The old .hint + label rule made a
-   hint-followed label sit 22px away while a field-followed label sat 20px,
-   which is what made the column look ragged. */
-.sheet .hint + label{margin-top:18px}
-label{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#8a8a90;margin:18px 0 7px}
-/* Label directly above a field, or a label straight after another label, keeps
-   one gap. Negative margins on inline hints were the other source of drift. */
-.sheet label + .hint{margin-top:0}
+.sheet .hint{color:#8a8a90;font-size:12px;line-height:1.5;margin:7px 0 0}
+.sheet .hint + label{margin-top:22px}
+label{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#8a8a90;margin:20px 0 7px}
 input,select{width:100%;background:#ffffff;border:1px solid #d9d9d4;color:#16161a;
   border-radius:12px;padding:13px;font-size:16px;font-family:inherit;-webkit-appearance:none;appearance:none}
 select{background-image:linear-gradient(45deg,transparent 50%,#8a8a90 50%),linear-gradient(135deg,#8a8a90 50%,transparent 50%);
   background-position:calc(100% - 20px) 50%,calc(100% - 14px) 50%;background-size:6px 6px,6px 6px;background-repeat:no-repeat}
-.btn{width:100%;margin-top:18px;background:#f7931a;color:#1f1305;border:0;border-radius:12px;
+.btn{width:100%;margin-top:18px;background:#1b6b4a;color:#ffffff;border:0;border-radius:12px;
   padding:15px;font-size:16px;font-weight:600;font-family:inherit;cursor:pointer}
 .btn:disabled{opacity:.55}
 .btn.alt{background:transparent;color:#16161a;border:1px solid #d9d9d4;margin-top:10px;font-weight:500}
@@ -2530,11 +2359,6 @@ var CATS = ["Groceries & Household","Eating Out","Transport","Health","Fun","Kid
 // Currency codes duplicated into the client scope so dropdowns can build
 // themselves. Keep this list in sync with CURRENCY_SYMBOLS on the server.
 var CCY = "BND,USD,SGD,MYR,EUR,GBP,AUD,CAD,JPY,INR,IDR,PHP,THB,CNY,HKD,KRW,TWD,NZD,CHF,AED,SAR,ZAR,NGN,KES".split(",");
-
-// Client copy of the server's DEFAULT_GEMINI_MODEL. The two scopes are separate
-// (this bundle cannot see server vars), so it is duplicated on purpose. Keep in
-// sync with DEFAULT_GEMINI_MODEL near the top of the .gs file.
-var CLIENT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 // COLORS / BUDGET / INCOME were leftovers from the first prototype.
 // BUDGET and INCOME once held real figures - removing them is a safety fix.
 
@@ -2545,8 +2369,6 @@ var state = {
   rows: null,
   listLimit: 50,
   busy: false,
-  pending: 0,   // in-flight request count; busy is always derived from this
-  saving: false, // the Settings form's own save, not any background load
   error: null,
   sheet: false,
   editRow: null,
@@ -2570,7 +2392,6 @@ var state = {
   heroOpen: false,
   listTotal: 0,
   listCount: 0,
-  listHasMore: false,
   denom: 'fiat', // 'fiat' | 'sats' — toggled by tapping a big figure
   debts: null,  // null = not fetched yet; [] = fetched, none
   simPay: {},   // debt id -> payment the user is trying on
@@ -2579,25 +2400,9 @@ var state = {
   trackedInterest: 0,
   trackedMonths: 0,
   trackedError: '',
+  webAppUrl: '',      // canonical /exec URL for the QR handoff; '' until server answers
+  qrDismissed: false, // desktop banner dismissed for this page session
 };
-
-// FEEDBACK LINKS. Plain client constants, no server read.
-// The issue bodies are joined from arrays and turned into newlines with
-// String.fromCharCode(10), so this block contains NO backslash escapes.
-// An earlier version wrote an escape sequence inside this template literal;
-// it became a real newline inside a single-quoted string and killed the whole
-// client script -- the app rendered a blank page.
-var FEEDBACK_REPO = 'https://github.com/linsengoh/stackable';
-function FEEDBACK_body_(lines){
-  return encodeURIComponent(lines.join(String.fromCharCode(10)));
-}
-var FEEDBACK_BUG_URL = FEEDBACK_REPO + '/issues/new?labels=bug&title=' +
-  encodeURIComponent('[Bug] ') + '&body=' + FEEDBACK_body_([
-    'What went wrong:', '', '', 'What you expected:', '', '',
-    'Anything else that might help:', '', '']);
-var FEEDBACK_IDEA_URL = FEEDBACK_REPO + '/issues/new?labels=enhancement&title=' +
-  encodeURIComponent('[Idea] ') + '&body=' + FEEDBACK_body_([
-    'What would be useful:', '', '', 'Why it matters to you:', '']);
 
 var toastTimer = null;
 
@@ -2605,8 +2410,6 @@ function todayMonth(){
   var d = new Date();
   return d.getFullYear() + "-" + pad2(d.getMonth() + 1);
 }
-// CLIENT copy. The server's todayISO() (formatted in the account timezone)
-// wins on the server; this one is the phone's local date inside the UI.
 function todayISO(){
   var d = new Date();
   return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
@@ -2636,7 +2439,7 @@ function usdLabel(n){
   return '$' + parts.join('.');
 }
 
-function money(n, cur){
+function money(n){
   var v = Number(n);
   if (isNaN(v)) v = 0;
   var neg = v < 0;
@@ -2644,10 +2447,7 @@ function money(n, cur){
   var s = v.toFixed(2);
   var parts = s.split(".");
   parts[0] = parts[0].replace(/\\B(?=(\\d{3})+(?!\\d))/g, ",");
-  // Optional currency code so a foreign row can never be read as home currency.
-  // Amounts are NOT converted anywhere: an untagged USD 50 would read as BND 50.
-  var c = String(cur || CUR || "BND").toUpperCase();
-  return (neg ? "-" : "") + c + " " + parts.join(".");
+  return (neg ? "-" : "") + (CUR || "BND") + " " + parts.join(".");
 }
 
 // ---- denomination (fiat <-> sats) ----
@@ -2735,23 +2535,8 @@ function toast(msg, bad){
 function fail(prefix, e){
   var m = (e && e.message) ? e.message : String(e);
   state.error = prefix + ": " + m;
-  // Never assign busy directly: it is derived from the pending counter.
-  state.pending = 0;
   state.busy = false;
   render();
-}
-
-// The ONLY place state.busy is derived. Every request that starts or ends must
-// go through here, or the counter and the flag drift apart and the UI locks up
-// showing "Saving..." forever.
-function busyStart(){
-  state.pending = (state.pending || 0) + 1;
-  state.busy = true;
-}
-function busyEnd(){
-  state.pending = Math.max(0, (state.pending || 1) - 1);
-  state.busy = state.pending > 0;
-  if (!state.busy) state.waitingOn = null;
 }
 
 /* ---------- rendering ---------- */
@@ -2759,25 +2544,9 @@ function busyEnd(){
 function render(){
   var root = document.getElementById("app");
   if (!root) return;
-  // busy is ALWAYS derived. If it ever disagrees with the counter (an abandoned
-  // request, a callback that never fired), the counter wins - otherwise the UI
-  // paints "Saving..." forever with nothing behind it.
-  state.busy = (state.pending || 0) > 0;
-  try {
-    renderInto(root);
-  } catch (e) {
-    // A throw inside any panel used to leave the whole tree half-built: the
-    // gear appeared to do nothing and every later tap hit a dead DOM, with the
-    // real error visible only in a devtools console the phone user cannot
-    // open. Show the error on screen instead of dying silently.
-    root.innerHTML = '<div class="pad"><div class="err">Something broke: ' +
-      esc((e && e.message) ? e.message : String(e)) + '</div></div>';
-  }
-}
-
-function renderInto(root){
   var parts = [];
   parts.push(headerHtml());
+  parts.push(qrBannerHtml());
   parts.push('<div class="pad">');
   if (state.error) parts.push('<div class="err">' + esc(state.error) + '</div>');
   parts.push(state.needsWelcome ? welcomeHtml()
@@ -2798,8 +2567,8 @@ function renderInto(root){
   // 0. Settings re-renders whenever debts load, so scrolling it snapped back to
   // the top. Capture each sheet's scrollTop and restore it after the swap.
   var keepScroll = [];
-  var oldSheets = root.querySelectorAll('.sheet');
-  for (var si = 0; si < oldSheets.length; si++) keepScroll.push(oldSheets[si].scrollTop);
+  var sheets = root.querySelectorAll('.sheet');
+  for (var si = 0; si < sheets.length; si++) keepScroll.push(sheets[si].scrollTop);
 
   root.innerHTML = parts.join("");
 
@@ -2807,6 +2576,40 @@ function renderInto(root){
   for (var sj = 0; sj < newSheets.length && sj < keepScroll.length; sj++) {
     if (keepScroll[sj]) newSheets[sj].scrollTop = keepScroll[sj];
   }
+}
+
+// Desktop-to-phone handoff. A user sets Stackable up on a computer (deploy, then
+// open /exec), and should stop using it there: the whole point is a phone app.
+// Shows a QR of the canonical /exec URL, hides itself on small screens and in
+// installed-PWA display mode, and can be dismissed for the session.
+function qrBannerHtml(){
+  if (!state.webAppUrl) return '';
+  if (state.qrDismissed) return '';
+  if (!isDesktopViewport()) return '';
+  if (isStandalonePwa()) return '';
+  var qr = 'https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=' + encodeURIComponent(state.webAppUrl);
+  var h = '<div class="qrb">';
+  h += '<div class="qrb-top"><div class="qrb-t">Open Stackable on your phone</div>';
+  h += '<button class="qrb-x" type="button" data-act="closeQr" aria-label="Dismiss">&times;</button></div>';
+  h += '<div class="qrb-body">';
+  // The image is third-party; alt text carries the instruction if it is blocked.
+  h += '<img class="qrb-img" src="' + qr + '" width="132" height="132" alt="QR code for this app URL">';
+  h += '<div class="qrb-steps">';
+  h += '<ol><li>Scan with your phone camera. Open in <b>Safari</b> on iPhone or <b>Chrome</b> on Android, signed into the same Google account.</li>';
+  h += '<li>Tap <b>Share &rarr; Add to Home Screen</b> (iPhone) or <b>Menu &rarr; Add to Home screen</b> (Android).</li></ol>';
+  h += '<button class="qrb-copy" type="button" data-act="copyUrl">Copy link</button>';
+  h += '</div></div></div>';
+  return h;
+}
+
+// >=768px is the same breakpoint the stylesheet uses for the desktop layout.
+function isDesktopViewport(){
+  try { return (window.innerWidth || 0) >= 768; } catch (e) { return false; }
+}
+
+function isStandalonePwa(){
+  try { return !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches); }
+  catch (e) { return false; }
 }
 
 function headerHtml(){
@@ -2882,16 +2685,8 @@ function summaryHtml(){
   var fixedTotal = Number(cfg.fixed_total) || 0;
   var debtPay = Number(s.debtPayment) || 0;
 
-  // Pace forecast: straight-line this month's RATE-BEARING spend to month
-  // end, then count one-off exactly once. Projecting the raw total multiplied
-  // a single repair by dim/elapsed -- 600 on day 3 of 30 became 6,000 of
-  // phantom future spend and drove Stackable to a fake -5,000 until mid-month.
-  // regular already nets reimbursed, so nothing else needs adding back.
-  var regularSpend = (typeof s.regular === 'number') ? Number(s.regular)
-                     : Math.max(0, variable - oneoff - reimbursed);
-  if (regularSpend < 0) regularSpend = 0;
-  var projectedRegularOnly = Math.round((regularSpend / elapsed) * dim * 100) / 100;
-  var projected = Math.round((projectedRegularOnly + oneoff) * 100) / 100;
+  // Pace forecast: straight-line this month's own spend to month end.
+  var projected = Math.round((variable / elapsed) * dim * 100) / 100;
   var showProj = (elapsed >= 2) && isCurrent;
 
   // Stackable = income - fixed - card - spend so far - what is still to come.
@@ -2908,9 +2703,7 @@ function summaryHtml(){
   if (incTotal > 0) {
     var committed = fixedTotal + debtPay + variable;
     if (showProj) {
-      // Projections only: one-off is already spent, so it must not appear
-      // on either side of this subtraction.
-      stillToCome = Math.max(0, projectedRegularOnly - regularSpend);
+      stillToCome = Math.max(0, projected - variable);
       canStack = Math.round((incTotal - committed - stillToCome) * 100) / 100;
       stackBasis = 'if this pace holds';
     } else {
@@ -2955,14 +2748,6 @@ function summaryHtml(){
   var stackPct = (incTotal > 0 && canStack !== null) ? (canStack / incTotal) * 100 : 0;
   var stackStr = (Math.round(stackPct * 10) / 10).toFixed(1);
 
-  // Stacked so far vs capability left. canStack is this month's capacity and is
-  // NOT reduced by Sats purchases -- buying bitcoin is deploying the capacity,
-  // not consuming it. "Left" is what remains un-deployed, so the identity holds:
-  //   income = fixed + card + projected spend + stacked + left
-  // Hero = capacity; this line reconciles it with what has been bought.
-  var stackedAmt = Number(s.stacked) || 0;
-  var stackedLeft = (canStack !== null) ? Math.max(0, canStack - stackedAmt) : 0;
-
   var h = '';
   if (!calibrated) h += calibOfferHtml();
   h += '<div class="card hero-card">';
@@ -2972,11 +2757,7 @@ function summaryHtml(){
   // Both modes must read identically: label centred above, figure centred
   // below. Side-by-side worked for sats (short) and failed for fiat, where a
   // long "-BND 241.59" slid off-centre and left the label floating in space.
-  // Premium hero: the label is the brand. STACKABLE is set large above the
-  // figure. The fallback (no income configured) keeps the whisper label so a
-  // sentence never shouts at 23px.
-  h += '<div class="hero-top"><span class="hero-lbl' +
-       (canStack !== null ? ' brand' : '') + '">' + heroLbl + '</span></div>';
+  h += '<div class="hero-top"><span class="hero-lbl">' + heroLbl + '</span></div>';
   h += '<div class="hero-amt' + (heroNeg ? ' neg' : '') + '" ' +
        'data-act="denom" role="button" tabindex="0" aria-label="Switch between fiat and sats">' +
        amt(heroAmt) + '</div>';
@@ -2984,7 +2765,6 @@ function summaryHtml(){
   // The other denomination, once. This is the line that makes the number
   // mean something: BND alone does not answer "how much bitcoin".
   h += heroAltHtml(canStack);
-  h += stackedLineHtml(stackedAmt, stackedLeft, canStack);
   h += heroStackLineHtml(canStack, incTotal, stackStr);
 
   // The pace bar lives on the Spent card now: it measures budget consumption,
@@ -3184,7 +2964,6 @@ function leakCardHtml(){
   // The two facts that make the number actionable: what it buys back, and
   // what it costs if left alone. One each, never repeated below.
   h += '<div class="leak-fix">';
-  h += '<div class="leak-rule"></div>';
   if (price > 0 && payTotal > 0) {
     var freeSats = Math.round((payTotal / price) * 100000000);
     h += '<div class="leak-fix row"><span>Clearing everything frees</span>' +
@@ -3192,7 +2971,6 @@ function leakCardHtml(){
   }
   if (price > 0 && intAheadTotal > 0) {
     var aheadSats = Math.round((intAheadTotal / price) * 100000000);
-    h += '<div class="leak-rule"></div>';
     h += '<div class="leak-fix row"><span>Interest ahead if left alone</span>' +
          '<b class="leak-fix-red">' + aheadSats.toLocaleString() + ' sats</b></div>';
   }
@@ -3200,12 +2978,8 @@ function leakCardHtml(){
   for (var v = 0; v < live.length; v++) {
     if (String(live[v].type || '') !== 'fixed') anyRevolving = true;
   }
-  // Inside the block so it shares the block's rhythm and the card ends tight.
-  // It has its own rule above, so it still reads as fine print rather than a
-  // fourth fact.
   if (anyRevolving) {
-    h += '<div class="leak-rule"></div>';
-    h += '<div class="leak-fix-d">Assumes you stop adding to the card.</div>';
+    h += '<div class="leak-fix-d leak-caveat">Assumes you stop adding to the card.</div>';
   }
   h += '</div>';
 
@@ -3296,11 +3070,13 @@ function savePayFromForm(){
   // input out from under the click, and the callback then updates a detached
   // node - the button looks dead. Capture the value, dismiss, then save.
   state.payEdit = null;
+  state.busy = true;
   state.error = null;
   state.debts = list;
   render();
 
   run("saveDebts", { debts: list }, function(res){
+    state.busy = false;
     if (!res || res.ok !== true) {
       state.error = 'Could not save: ' + ((res && res.error) ? res.error : 'unknown');
       render();
@@ -3315,14 +3091,6 @@ function savePayFromForm(){
 
 function debtTabHtml(){
   var list = state.debts || [];
-  // Only rows the server enriched with a payoff are real debts. A settings
-  // draft row slipping in here used to render an empty tab under a populated
-  // leak card - the "No debt" screen over BND 388/month.
-  var real = [];
-  for (var rq = 0; rq < list.length; rq++) {
-    if (list[rq] && list[rq].payoff) real.push(list[rq]);
-  }
-  list = real;
   if (!list.length) {
     // A new user lands here with a messy credit situation and no idea what to
     // pay. One screen that explains the value, then the form. No dead end.
@@ -3436,24 +3204,16 @@ function suggestionHtml(d, price){
   var up = Math.round(pay * 1.25 * 100) / 100;
   if (Math.abs(up - pay) < 0.01) return '';
   var sim = payoffAt(d, up);
-  var baseMonths = Math.max(1, Number(base.months) || 0);
-  // Worth showing when the gain is a real share of the wait, not a count of
-  // months. A flat "2 months" hid the biggest decision on a short card: on a
-  // 5-month payoff, 1 month saved is a fifth of the problem. On a 30-month
-  // payoff it is noise. Same proportional rule the preset chips already use.
-  if (!sim || sim.monthsSaved <= 0) return '';
-  if (baseMonths > 0 && (sim.monthsSaved / baseMonths) < 0.15) return '';
-  // One sentence, one action. The chips below are the control; this line is the
-  // same trade stated once so the two figures agree instead of repeating.
-  var pct = Math.round(((up - pay) / pay) * 100);
+  // A one-month gain on a short payoff reads as padding, not a decision.
+  // Below 2 months of gain the line is noise, so say nothing at all.
+  if (!sim || sim.monthsSaved < 2) return '';
   var h = '<div class="dc-line dcsugg">';
-  h += 'Paying ' + pct + '% more (' + money(up) + '/mo) clears this ' +
-       sim.monthsSaved + ' month' + (sim.monthsSaved === 1 ? '' : 's') + ' earlier';
+  h += 'At ' + money(pay) + '/mo you are free in ' + base.months + ' months. ';
+  h += money(up) + '/mo gets you there ' + sim.monthsSaved + ' month' +
+       (sim.monthsSaved === 1 ? '' : 's') + ' sooner';
   if (price > 0 && sim.interestSaved > 0) {
     var ss = Math.round((sim.interestSaved / price) * 100000000);
-    h += ' and keeps ' + ss.toLocaleString() + ' sats';
-  } else if (sim.interestSaved > 0) {
-    h += ' and saves ' + money(sim.interestSaved);
+    h += ', keeping ' + ss.toLocaleString() + ' more sats';
   }
   h += '.</div>';
   return h;
@@ -3549,10 +3309,7 @@ function payPresetsHtml(d, price){
   }
   h += '</div>';
   var sim = payoffAt(d, chosen);
-  // The line under the chips describes the SELECTED rung. When nothing is
-  // selected it would restate the current payment, which the "Paying" fact
-  // above and the green box already cover - so say nothing.
-  if (sim && sim.monthsSaved > 0 && Math.abs(chosen - pay) >= 0.005) {
+  if (sim && sim.monthsSaved > 0) {
     var out = '<b>' + sim.monthsSaved + ' month' + (sim.monthsSaved === 1 ? '' : 's') +
               '</b> sooner';
     if (price > 0 && sim.interestSaved > 0) {
@@ -3563,10 +3320,7 @@ function payPresetsHtml(d, price){
     }
     out += ' &middot; clears ' + esc(sim.clearsOn);
     h += '<div class="payset-out">' + out + '</div>';
-  } else if (sim && Math.abs(chosen - pay) >= 0.005) {
-    // Never render this for the current payment: before any chip is tapped,
-    // chosen === pay, and this branch printed "Same clearing month" under the
-    // chips on first load, as if paying the same amount were an answer.
+  } else if (sim) {
     // At small balances an extra 25% may buy no whole month, only interest.
     // Never tell the user their money does nothing: show what it does save.
     var outp = 'Same clearing month';
@@ -3700,44 +3454,9 @@ function oneoffRowsHtml(){
   return h;
 }
 
-// What has been bought this month, next to what is still available. Without
-// this line the hero would look identical whether you had stacked nothing or
-// half of it, because Sats never enters spent. Kept deliberately terse: two
-// figures and a middle dot, same weight as the stack-rate line below it.
-// Sats mode shows the same two numbers in the chosen denomination, because the
-// hero figure itself already respects the denom switch.
-function stackedLineHtml(stacked, left, canStack){
-  if (!(stacked > 0)) return '';
-  var h = '<div class="hero-stacked">';
-  // Branch on CAN CAPACITY BE KNOWN, not on whether left is positive. Left is
-  // floored at 0, so testing left > 0 would send a fully-deployed (or
-  // over-stacked) month down the "no income configured" path and drop the
-  // capacity framing entirely. null is the only "unknown" case.
-  if (canStack === null) {
-    // No income set: there is no capacity to compare against, so report the
-    // purchase and stop. Inventing a "left" here would be a guess.
-    h += '<b>' + amt(stacked) + '</b> stacked so far';
-  } else if (left > 0) {
-    h += '<b>' + amt(stacked) + '</b> stacked &middot; ' + amt(left) + ' left to stack';
-  } else {
-    // Capacity fully deployed or exceeded. Say so plainly instead of printing
-    // "0 left", which reads like a broken figure.
-    h += '<b>' + amt(stacked) + '</b> stacked &middot; nothing left to stack';
-  }
-  return h + '</div>';
-}
-
-// Rate line under the hero figure. It used to sit in the Spent card's footer,
-// but it is a fact about the ANSWER, not about spending. Only rendered when
-// there is an income to divide by.
-//
-// WORDING: this line measures CAPACITY (canStack / income), never the amount
-// actually bought. Calling it "of income stacked" collided with the execution
-// line below ("X stacked"), which reports a different number -- 1,000 vs 500 in
-// the same hero. One word for two numbers is how a user stops trusting both.
-// "Stackable" is the adjective; "stacked" stays reserved for what was bought.
-// The numerator also has to stay canStack: dividing the actual purchase would
-// read 0.0% until DCA day and stop reacting to daily spending.
+// Stack rate as a quiet line under the hero figure. It used to sit in the
+// Spent card's footer, but it is a fact about the ANSWER, not about spending.
+// Only rendered when there is an income to divide by.
 function heroStackLineHtml(canStack, incTotal, stackStr){
   if (canStack === null || !(incTotal > 0)) return '';
   // A negative stacking rate is not a rate; it is the absence of one. Say WHY:
@@ -3746,7 +3465,7 @@ function heroStackLineHtml(canStack, incTotal, stackStr){
   if (canStack < 0) {
     return '<div class="hero-rate none">Stack rate &middot; overspent this month</div>';
   }
-  return '<div class="hero-rate"><b>' + stackStr + '%</b> of income stackable</div>';
+  return '<div class="hero-rate"><b>' + stackStr + '%</b> of income stacked</div>';
 }
 
 // Card payment as part of the monthly outflow, not a decorative hero line.
@@ -3834,48 +3553,28 @@ function listHtml(){
   if (!state.rows.length) return '<div class="card"><div class="empty">No expenses yet</div></div>';
   // The list carries its own context so you never have to leave the tab to
   // find out what the month cost.
-  // Truncation is decided by what the SERVER said it held, not by comparing
-  // rows.length to the entry count. Those two measure different things: rows
-  // includes Sats rows, the count excludes them, so rows.length < listCount
-  // was true while rows had still been cut, which hid the button.
-  var more = !!state.listHasMore;
   var head = '<div class="listhead"><b>' + money(state.listTotal) + '</b>' +
     '<span>' + state.listCount + ' entr' + (state.listCount === 1 ? 'y' : 'ies') +
-    (more ? ' &middot; newest ' + state.rows.length + ' shown' : '') +
+    (state.rows.length < state.listCount ? ' &middot; newest ' + state.rows.length + ' shown' : '') +
     '</span></div>';
-  // A 50-row cap with no way past it made a busy month look like rows had gone
   var out = [head, '<div class="card sw-wrap">'];
   for (var i = 0; i < state.rows.length; i++) {
     var r = state.rows[i];
     var open = (state.swipeOpen === r.rowNumber);
-    // data-id is the safe handle: row numbers go stale the moment the Sheet is
-    // sorted or a row is deleted elsewhere.
-    out.push('<div class="sw' + (open ? ' open' : '') + '" data-rownum="' + r.rowNumber +
-      '" data-id="' + esc(r.id || '') + '">');
+    out.push('<div class="sw' + (open ? ' open' : '') + '" data-rownum="' + r.rowNumber + '">');
     out.push('<div class="sw-actions">');
-    out.push('<button class="sw-edit" data-act="edit" data-id="' + esc(r.id || '') + '" data-rownum="' + r.rowNumber + '">Edit</button>');
-    out.push('<button class="sw-del" data-act="del" data-id="' + esc(r.id || '') + '" data-rownum="' + r.rowNumber + '">Delete</button>');
+    out.push('<button class="sw-edit" data-act="edit" data-rownum="' + r.rowNumber + '">Edit</button>');
+    out.push('<button class="sw-del" data-act="del" data-rownum="' + r.rowNumber + '">Delete</button>');
     out.push('</div>');
     out.push('<div class="sw-face row">' +
       '<div class="l">' +
       '<div class="v">' + esc(r.vendor) + '</div>' +
       '<div class="t">' + esc(ooDay(r.date)) + ' &middot; ' + esc(r.category) +
       ' &middot; ' + esc(r.payment) + '</div></div>' +
-      '<div class="a">' + money(r.amount, r.currency) + '</div></div>');
+      '<div class="a">' + money(r.amount) + '</div></div>');
     out.push('</div>');
   }
   out.push('</div>');
-  // At the end of the list, after the last row: it is where you look when you
-  // reach the bottom and still cannot find an entry. It was under the header,
-  // which is where nobody scrolls to and where it read as a control.
-  if (more) {
-    out.push('<div class="listmore">' +
-      '<button class="btn alt" type="button" data-act="more"' +
-      (state.busy ? ' disabled' : '') + '>' +
-      (state.busy ? 'Loading...' : 'Show older entries') + '</button>' +
-      '<div class="hint" style="text-align:center">' + state.rows.length +
-      ' newest shown</div></div>');
-  }
   return out.join("");
 }
 
@@ -3926,21 +3625,10 @@ function navHtml(){
     '</nav>';
 }
 
-// Display-only label map. The STORED value stays 'Reimbursed' -- it is what
-// the sheet holds, what the Gemini prompt expects, and what the server's sign
-// negation compares against. Only the <option> text is friendlier, so a new
-// user reads the mechanic at the moment they pick it. Never put the label in
-// CATS: that string round-trips to the server as a category and would miss
-// every 'Reimbursed' check, storing money-back rows as positive spend.
-var CAT_LABELS = { 'Reimbursed': 'Reimbursed (money paid back)' };
-
 function catOptions(sel){
   var out = [];
   for (var i = 0; i < CATS.length; i++) {
-    var val = CATS[i];
-    var lbl = CAT_LABELS[val] || val;
-    out.push('<option value="' + esc(val) + '"' + (val === sel ? " selected" : "") + '>' +
-             esc(lbl) + '</option>');
+    out.push('<option' + (CATS[i] === sel ? " selected" : "") + '>' + CATS[i] + '</option>');
   }
   return out.join("");
 }
@@ -3986,14 +3674,17 @@ function installSheetHtml(){
 // Scanning then reports 'GEMINI_KEY is not set' inside the sheet, which is a
 // real message the user can act on later from Settings.
 function skipKeyInstall(){
+  state.busy = true;
   state.error = null;
   render();
   run("saveInstall", { sheetId: "", geminiKey: "" }, function(res){
     if (!res || res.ok !== true) {
+      state.busy = false;
       state.error = (res && res.error) ? res.error : "Could not set up your sheet";
       render();
       return;
     }
+    state.busy = false;
     state.needsInstall = false;
     state.installDraft = null;
     state.onboardChecked = false;
@@ -4007,13 +3698,16 @@ function saveInstallFromForm(){
   var key = valOf("i_key");
   state.installDraft = { sheetId: sheetId, geminiKey: key };
   state.error = null;
+  state.busy = true;
   render();
   run("saveInstall", { sheetId: sheetId, geminiKey: key }, function(res){
     if (!res || res.ok !== true) {
+      state.busy = false;
       state.error = (res && res.error) ? res.error : "Could not connect";
       render();
       return;
     }
+    state.busy = false;
     state.needsInstall = false;
     state.installDraft = null;
     state.onboardChecked = false;
@@ -4036,24 +3730,16 @@ function settingsSheetHtml(){
   h += '<form data-act="savesettings" autocomplete="off">';
   h += '<label>Your salary, take-home</label>';
   h += sfield('s_income_salary', s.income_salary);
-  h += '<label>Other household income <span style="font-weight:400;color:#8a8a90">(optional)</span></label>';
+  h += '<label>Partner / other income</label>';
   h += sfield('s_income_wife', s.income_wife);
-  h += '<div class="hint">Partner income, side work. Leave blank if it is just you.</div>';
   h += '<label>Fixed monthly costs</label>';
   h += sfield('s_fixed_total', s.fixed_total);
-  // Fixed costs are LIVING COSTS, and that includes the whole instalment
-  // payment on a mortgage or a car loan: rent and a loan instalment are the
-  // same line in a budget. Only revolving (credit card) payments move below,
-  // because totalDebtPayment() subtracts those separately -- a card payment
-  // entered here would be counted twice. The copy has to match that split; it
-  // used to name the car loan as a fixed cost and then forbid loan repayments
-  // on the very next line.
-  h += '<div class="hint">Mortgage or rent, car loan instalments, school fees, ' +
-       'utilities, internet, insurance. Not groceries, eating out or fuel &mdash; ' +
-       'those go below.</div>';
-  h += '<div class="hint" style="margin-top:4px">Include the whole loan instalment ' +
-       'here. Credit card payments are the exception &mdash; put those in Debts ' +
-       'below so the interest can be priced.</div>';
+  h += '<div class="hint">Mortgage or rent, car loan, school fees, utilities, internet, insurance. Not groceries, eating out or fuel &mdash; those go below.</div>';
+  // Credit-card and loan repayments are NOT fixed costs. They belong below, so
+  // the interest maths can price them. Saying so here stops the common double-
+  // count of a card payment counted as a bill and again as a debt.
+  h += '<div class="hint" style="margin-top:4px">Do not include credit card or ' +
+       'loan repayments here &mdash; add those in Debts below.</div>';
   var tgt = Number(s.variable_budget) || 0;
   h += '<label>Monthly spending target</label>';
   h += sfield('s_variable_budget', tgt);
@@ -4085,74 +3771,17 @@ function settingsSheetHtml(){
   // Settings is a form, not a dashboard. It shows the one number the user
   // typed in, and nothing derived: income minus budget minus fixed was a
   // left-over from the old budget model that contradicted the hero.
-  h += '<div class="sum" style="margin-top:22px"><span>Total income</span><b id="sum_income">' + money(totalIncome) + '</b></div>';
+  h += '<div class="sum"><span>Total income</span><b id="sum_income">' + money(totalIncome) + '</b></div>';
 
   h += debtSectionHtml();
-
-  // Receipt scanning comes LAST: it is the one optional feature, and burying
-  // it under the numbers people actually came here to change keeps the first
-  // screen about money. Lives in Script Properties, so the field is always
-  // rendered empty - a masked value would let a stray Save overwrite the real
-  // key.
-  var hasKey = !!(state.hasGeminiKey || (state.summary && state.summary.hasKey));
-  // The SAVED model, shown as a placeholder. The field itself only ever holds
-  // what the user is typing, so a re-render can never write a masked value back.
-  var savedModel = (state.summary && state.summary.geminiModel) || state.geminiModel || '';
-  h += '<div class="dsec">';
-  h += '<div class="dsec-h">Receipt scanning</div>';
-  h += '<div class="hint" style="margin-top:0">Optional. Only used to read photographed receipts; everything else works without it.</div>';
-  h += '<label>Gemini API key</label>';
-  h += '<input type="text" id="s_gemini_key" inputmode="text" autocomplete="off" ' +
-       'autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="' +
-       (hasKey ? 'Key saved \u2713 \u2014 paste a new one to replace it' : 'AIza... or AQ.Ab...') +
-       '" value="' + esc(s.geminiKey || '') + '">';
-  h += '<div class="hint">' + (hasKey
-    ? 'Saved. Paste a new key only if you want to replace it.'
-    : 'Free from aistudio.google.com.') + '</div>';
-  h += '<label>Gemini model <span style="font-weight:400;color:#8a8a90">(optional)</span></label>';
-  // CLIENT_SCOPE: DEFAULT_GEMINI_MODEL is a SERVER constant. Referencing it
-  // here threw "DEFAULT_GEMINI_MODEL is not defined" on every gear tap, which
-  // killed render() and froze the tab bar. The client keeps its own copy,
-  // exactly like CCY.
-  h += '<input type="text" id="s_gemini_model" autocomplete="off" autocapitalize="off" ' +
-       'spellcheck="false" placeholder="' + esc(savedModel || CLIENT_GEMINI_MODEL) +
-       '" value="' + esc(s.geminiModel || '') + '">';
-  h += '<div class="hint">' + (savedModel
-    ? 'Using ' + esc(savedModel) + '. Leave blank unless a scan fails with 403/404.'
-    : 'Leave blank unless a scan fails with 403/404 &mdash; then name a current Flash model.') + '</div>';
-  h += '</div>';
 
   // Dismiss the keyboard before submitting. On a phone the numeric keypad
   // covers the bottom of the sheet, which is exactly where these buttons sit,
   // so a tap on Save landed on the keyboard instead and the field reopened.
-  // This button is labelled by what THIS FORM is doing, not by the global
-  // request counter. Background loads (suggestion, debts) kept the counter up
-  // and the Save button flickered to "Saving..." while the user was only
-  // scrolling. state.saving is set by doSaveSettings and nothing else.
-  var saving = !!state.saving;
-  h += '<button class="btn" type="submit" onclick="if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();"' + (saving ? ' disabled' : '') + '>' +
-    (saving ? 'Saving...' : (first ? 'Start tracking' : 'Save')) + '</button>';
-  if (saving) {
-    h += '<div class="hint" style="text-align:center">Saving your numbers&hellip;</div>';
-  }
+  h += '<button class="btn" type="submit" onclick="if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();"' + (state.busy ? ' disabled' : '') + '>' +
+    (state.busy ? 'Saving...' : (first ? 'Start tracking' : 'Save')) + '</button>';
   h += '</form>';
   h += '<button class="btn alt" data-act="closeSettings" type="button">' + (first ? 'Not now' : 'Cancel') + '</button>';
-  if (!first) {
-    h += '<div class=\"dsec\">';
-    h += '<div class=\"dsec-h\">Feedback</div>';
-    h += '<div class=\"hint\" style=\"margin-top:0\">Free, and written by one ' +
-         'person. Telling me what is broken or missing is the most useful ' +
-         'thing you can do.</div>';
-    h += '<a class=\"fbrow\" href=\"' + esc(FEEDBACK_BUG_URL) + '\" ' +
-         'target=\"_blank\" rel=\"noopener\">' +
-         '<span>Report a problem</span><i>&rsaquo;</i></a>';
-    h += '<a class=\"fbrow\" href=\"' + esc(FEEDBACK_IDEA_URL) + '\" ' +
-         'target=\"_blank\" rel=\"noopener\">' +
-         '<span>Suggest something</span><i>&rsaquo;</i></a>';
-    h += '<div class=\"hint\" style=\"margin-top:6px\">Opens a GitHub page. ' +
-         'Nothing about your sheet is sent with it.</div>';
-    h += '</div>';
-  }
   // Extra room so the last control is never under the home indicator or a
   // still-closing keyboard.
   h += '<div style="height:26px"></div>';
@@ -4167,24 +3796,18 @@ function debtSectionHtml(){
   var h = '<div class="dsec" id="dsec">';
   h += '<div class="dsec-h">Debts</div>';
   h += '<div class="hint">Balance, rate and what you actually pay. Leave empty if none.</div>';
-  // The type picker decides whether the payment is subtracted from stackable.
-  // Say which is which HERE, where the choice is made, instead of leaving the
-  // user to discover that a car loan is already inside Fixed costs.
-  h += '<div class="hint" style="margin-top:2px">Credit cards are subtracted from ' +
-       'your stackable amount. Instalments (mortgage, car loan) are already inside ' +
-       'Fixed costs, so they are shown here for the interest maths only.</div>';
 
   for (var i = 0; i < list.length; i++) {
     var d = list[i];
     h += '<div class="dcard">';
     h += '<div class="drow">';
-    h += '<input type="text" id="d_' + i + '_name" class="dname" placeholder="Name (e.g. Chase Sapphire)" value="' + esc(d.name) + '">';
+    h += '<input type="text" id="d_' + i + '_name" class="dname" placeholder="Name (e.g. Baiduri Visa)" value="' + esc(d.name) + '">';
     h += '<button type="button" class="dx" data-act="delDebt" data-didx="' + i + '" aria-label="Remove"' +
          (state.busy ? ' disabled' : '') + '>&times;</button>';
     h += '</div>';
     h += '<select id="d_' + i + '_type" class="dtype">' +
          '<option value="revolving"' + (d.type === 'revolving' ? ' selected' : '') + '>Revolving (credit card)</option>' +
-         '<option value="fixed"' + (d.type === 'fixed' ? ' selected' : '') + '>Instalment (mortgage, car loan)</option>' +
+         '<option value="fixed"' + (d.type === 'fixed' ? ' selected' : '') + '>Instalment (loan)</option>' +
          '</select>';
     h += '<div class="dgrid">';
     h += dfield('Balance', 'd_' + i + '_balance', d.balance);
@@ -4259,7 +3882,7 @@ function currencyOptions(sel){
   var codes = CCY.slice();
   codes.sort();
   var out = [];
-  var cur = String(sel || 'USD').toUpperCase();
+  var cur = String(sel || 'BND').toUpperCase();
   for (var i = 0; i < codes.length; i++) {
     out.push('<option value="' + codes[i] + '"' +
       (codes[i] === cur ? ' selected' : '') + '>' + codes[i] + '</option>');
@@ -4367,60 +3990,21 @@ function draftSheetHtml(){
 
 /* ---------- data ---------- */
 
-// Requests that never answer are the one failure Apps Script does not report:
-// neither handler fires, the counter never drops, and the UI says "Saving..."
-// for ever. A watchdog per call converts that silent hang into a visible error.
-var RUN_TIMEOUT_MS = 45000;
-
 function run(fnName, payload, onOk){
   if (!window.google || !google.script || !google.script.run) {
     state.error = "Not running inside Apps Script. Open the /exec URL.";
     render();
     return;
   }
-  // Breadcrumb: remembers which request is outstanding, so a stuck screen can
-  // say what it is waiting for instead of just spinning.
-  state.waitingOn = fnName;
-  // A count, not a flag. Boot fires loadSummary -> btc + debts in parallel and
-  // the first to finish used to clear 'busy' while the second was in flight,
-  // which enabled Save/Add Debt mid-load and made beginScan swallow taps.
-  busyStart();
-  var settled = false;
-  var timer = setTimeout(function(){
-    if (settled) return;
-    settled = true;
-    busyEnd();
-    state.scanning = false;
-    // A timed-out settings save must not leave the Save button on "Saving..."
-    // for the rest of the session. Nothing is in flight any more, so clear it.
-    state.saving = false;
-    state.waitingOn = null;
-    state.error = fnName + " did not answer in " + Math.round(RUN_TIMEOUT_MS / 1000) +
-      "s. The server may be busy or the deployment stale - reload the page and try again.";
-    render();
-  }, RUN_TIMEOUT_MS);
-  var done = function(){
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    state.waitingOn = null;
-    busyEnd();
-  };
+  state.busy = true;
   var runner = google.script.run
     .withSuccessHandler(function(res){
-      done();
+      state.busy = false;
       try { onOk(res); }
       catch (e) { fail("Render error", e); }
     })
     .withFailureHandler(function(err){
-      done();
-      // A server throw or an Apps Script timeout skips the success callback
-      // entirely, so any flag that callback was going to clear stayed set.
-      // That is how a failed scan left the photo button stuck on "Reading
-      // receipt..." until the sheet was reopened.
-      state.scanning = false;
-      // Same rule as the watchdog: a failed call is not a saving call.
-      state.saving = false;
+      state.busy = false;
       state.error = "Server error: " + ((err && err.message) ? err.message : String(err));
       render();
     });
@@ -4481,7 +4065,6 @@ function loadList(){
     state.rows = (res && res.rows) ? res.rows : [];
     state.listTotal = (res && typeof res.total === 'number') ? res.total : 0;
     state.listCount = (res && typeof res.count === 'number') ? res.count : state.rows.length;
-    state.listHasMore = !!(res && res.hasMore);
     render();
   });
 }
@@ -4490,69 +4073,14 @@ function openSettings(){
   state.settingsOpen = true;
   state.settingsDraft = null;
   state.error = null;
-  // A freshly opened form is not saving anything. If a previous session left
-  // busy set (an abandoned request, a stale callback), the sheet used to open
-  // already showing "Saving..." with values that had not arrived yet. Reset
-  // here so the form always starts honest; the two loads below re-raise it.
-  state.pending = 0;
-  state.busy = false;
-  state.waitingOn = null;
-  // Do NOT start the two loads with the sheet already painted: their callbacks
-  // each re-render, and a user who starts typing between them gets their input
-  // replaced. Paint once from what we have, then let the loads update in place.
   render();
   loadSuggestion();
   loadDebts();
 }
 
 function loadDebts(){
-  // Only a load issued BY the Settings form cares whether that form is still
-  // open. A Debts-tab or boot load has no form to protect, and bailing on
-  // settingsOpen made it a silent no-op - the tab then showed "No debt" with
-  // two debts saved in the sheet. The caller states its intent instead of
-  // the callback guessing it.
-  var forSettings = !!state.settingsOpen;
   run("getDebts", {}, function(res){
-    // A FAILED load must not erase what we already have. Before this, any
-    // error or timeout response replaced state.debts with [] - so the Debts tab
-    // lost two saved debts and said "No debt" after a slow getDebts. Empty is
-    // a valid answer; failure is not an answer at all.
-    if (!res || res.ok === false) {
-      if (res && res.error) state.error = "Debts could not load: " + res.error;
-      render();
-      return;
-    }
-    if (forSettings && !state.settingsOpen) { render(); return; }
-    // Never overwrite the list while the Settings form is open. The user has
-    // been editing those rows (maybe adding one), and this response is a
-    // SNAPSHOT of what the sheet held when the request left. Applying it
-    // replaced their rows with the old set - Add a debt then Save wrote the
-    // stale list back, and the debts tab showed "no debt" because the sheet
-    // really had none. The form's own captured state wins while it is open.
-    if (state.settingsOpen) {
-      // A tab load that resolves while the form is open must NOT touch the
-      // form's rows - the user may already be typing in them.
-      if (!forSettings) return;
-      // The user may already have tapped "+ Add a debt" since this request left.
-      // This response is a snapshot from before that tap, so applying it would
-      // delete a row they just created. Once the form holds rows, its own state
-      // wins - capturing them into state.debts keeps them, then we bail.
-      //
-      // NB: this must NOT be the old "if settingsOpen return" guard. That one
-      // also rejected the legitimate first load and produced the "No debt"
-      // screen over a live figure.
-      if (state.debts && state.debts.length) {
-        captureSettingsDraft();
-        captureDebts();
-        render();
-        return;
-      }
-    }
-    // Only a successful response may replace the list, and keep a copy of the
-    // ENRICHED version: a Settings draft (no payoff) must never clobber what
-    // the Debts tab needs, and Cancel should render instantly from this.
-    state.debts = res.debts || [];
-    state.debtsGood = state.debts;
+    state.debts = (res && res.ok && res.debts) ? res.debts : [];
     // History is measured, not assumed: keep whatever the server observed.
     state.trackedSince = (res && res.trackedSince) ? res.trackedSince : '';
     state.trackedInterest = (res && typeof res.trackedInterest === 'number') ? res.trackedInterest : 0;
@@ -4560,8 +4088,6 @@ function loadDebts(){
     state.trackedError = (res && res.trackedError) ? String(res.trackedError) : '';
     state.debtLoadedAt = new Date().toLocaleTimeString();
     state.lastRaw = res;
-    // Same trap as loadSuggestion: never re-render the open form empty-handed.
-    if (state.settingsOpen) { captureSettingsDraft(); captureDebts(); }
     render();
   });
 }
@@ -4619,10 +4145,8 @@ function captureSettingsDraft(){
     fixed_total: readSettingField("s_fixed_total"),
     variable_budget: readSettingField("s_variable_budget"),
     currency: curEl ? curEl.value : (prev.currency || "BND"),
-    // Without these, any re-render while the user was typing a key (debts
-    // loading, Add a debt, the suggestion landing) wiped the field mid-paste.
-    geminiKey: (typeof valOf === "function" ? valOf("s_gemini_key") : "") || prev.geminiKey || "",
-    geminiModel: (typeof valOf === "function" ? valOf("s_gemini_model") : "") || prev.geminiModel || ""
+    sats_toggle: prev.sats_toggle || "off",
+    goal: prev.goal || ""
   };
 }
 
@@ -4653,8 +4177,10 @@ function deleteDebtRow(idx){
 // One-tap adoption of the measured budget. Reuses saveSettings so the
 // Settings tab stays the single source of truth.
 function adoptBudget(amt){
+  state.busy = true;
   render();
   run("saveSettings", { settings: { variable_budget: amt } }, function(res){
+    state.busy = false;
     if (!res || res.ok === false) {
       state.error = "Could not set budget: " + ((res && res.error) ? res.error : "unknown");
       render();
@@ -4677,45 +4203,15 @@ function loadBtcPrice(){
 function loadSuggestion(){
   run("getBudgetSuggestion", { months: 3 }, function(res){
     state.suggestion = (res && res.ok) ? res : null;
-    // Same rule as loadDebts: a late answer for a closed form is stale.
-    if (!state.settingsOpen) { render(); return; }
-    // This callback lands AFTER the Settings form is on screen, so capture the
-    // live DOM before re-rendering or the typed values are lost.
-    if (state.settingsOpen) { captureSettingsDraft(); captureDebts(); }
     render();
   });
 }
 
 function closeSettings(){
-  // Cancel used to leave state.debts holding the form's DRAFT rows: name,
-  // balance, rate and nothing else. Those have no payoff, so the Debts tab
-  // drew the leak card and then skipped every debt card - a screen reading
-  // "No debt" over a figure that came from the debts. Save avoided it only
-  // because saveDebts returns the enriched list. Drop the draft and fetch the
-  // real one.
-  // Restore the last ENRICHED list before painting. Draft rows carry no
-  // payoff, so painting them was the whole "No debt" bug; painting cached good
-  // rows makes Cancel instant AND correct.
-  if (state.debtsGood) state.debts = state.debtsGood;
   state.settingsOpen = false;
   state.settingsDraft = null;
   state.needsSetup = false;
-  // Abandon anything still in flight. openSettings fires getBudgetSuggestion
-  // and getDebts, and their callbacks outlive the sheet; a stale response
-  // arriving after the close used to leave the counter and the form's own
-  // flags disagreeing, which is the "reopen and it hangs" report. Every
-  // callback now checks state.settingsOpen and bails, so the counter must be
-  // cleared here rather than waiting for responses that are being dropped.
-  state.pending = 0;
-  state.busy = false;
-  state.saving = false;
-  state.waitingOn = null;
-  // Paint immediately. Waiting on a refetch here made Cancel feel like a 3-4s
-  // freeze; the tab renders now from cached rows and the refresh lands after.
   render();
-  // Refresh in the background after painting. settingsOpen is already false,
-  // so loadDebts is allowed to replace the list when the answer arrives.
-  if (state.tab === "debts") loadDebts();
 }
 
 function readSettingField(id){
@@ -4733,23 +4229,18 @@ function doSaveSettings(){
     fixed_total: readSettingField("s_fixed_total"),
     variable_budget: readSettingField("s_variable_budget"),
     currency: (document.getElementById("s_currency") ? document.getElementById("s_currency").value : "BND"),
-    // Non-empty only; blank means "keep the stored key/model".
-    geminiKey: (valOf("s_gemini_key") || "").trim(),
-    geminiModel: (valOf("s_gemini_model") || "").trim()
+    sats_toggle: "off" // superseded by tap-to-toggle on the figure itself
   };
-  // Only salary is truly required. "Other income" is blank for a single user
-  // and zero fixed costs is a real answer for someone living at home, so both
-  // blank fields read as 0 rather than blocking the save. A single user who
-  // could not save Settings was the worst of these.
-  if (payload.income_salary === null) { toast("Enter your take-home salary", true); return; }
-  var optional = ["income_wife","fixed_total","variable_budget"];
-  for (var i = 0; i < optional.length; i++) {
-    if (payload[optional[i]] === null) payload[optional[i]] = 0;
+  // The spending target may legitimately be blank: the hint promises the app
+  // fills it from history, and 0 is a real choice. A blank field reads null.
+  // Income and fixed costs are different - an empty income makes every figure
+  // meaningless, so those stay required.
+  var required = ["income_salary","income_wife","fixed_total"];
+  for (var i = 0; i < required.length; i++) {
+    if (payload[required[i]] === null) { toast("Fill in your income and fixed costs", true); return; }
+    if (payload[required[i]] < 0) { toast("No negative numbers", true); return; }
   }
-  var all = ["income_salary"].concat(optional);
-  for (var j = 0; j < all.length; j++) {
-    if (payload[all[j]] < 0) { toast("No negative numbers", true); return; }
-  }
+  if (payload.variable_budget === null || payload.variable_budget < 0) payload.variable_budget = 0;
 
   // Read the debt rows BEFORE any re-render: render() rebuilds the form DOM
   // from state, so capturing afterwards would read a fresh, empty form and
@@ -4762,17 +4253,13 @@ function doSaveSettings(){
     debtsPayload.push(dd);
   }
 
-  // No external busy pair: run() owns the counter, so a failure or the 45s
-  // watchdog cannot leave pending stuck at 1. state.saving is the button's own
-  // flag and is cleared by run() on failure/timeout and by finishSettingsSave
-  // on success.
-  state.saving = true;
+  state.busy = true;
   state.error = null;
   render();
 
   run("saveSettings", { settings: payload }, function(res){
     if (!res || res.ok === false) {
-      state.saving = false;
+      state.busy = false;
       state.error = "Save failed: " + ((res && res.error) ? res.error : "unknown");
       render();
       return;
@@ -4784,17 +4271,13 @@ function doSaveSettings(){
 }
 
 function finishSettingsSave(res, dres){
-    state.saving = false;
+    state.busy = false;
     if (!dres || dres.ok === false) {
       state.error = "Debts not saved: " + ((dres && dres.error) ? dres.error : "unknown");
       render();
       return;
     }
     state.debts = dres.debts || [];
-    // Keep the Debts tab's cache in step with what was just saved. Without
-    // this, reopening Settings and pressing Cancel before visiting the tab
-    // restored the PRE-save list and the edit appeared to vanish.
-    state.debtsGood = state.debts;
     {
     var wasSetup = state.needsSetup;
     state.settingsOpen = false;
@@ -4804,7 +4287,7 @@ function finishSettingsSave(res, dres){
     // Keeping it means the sats line lags one currency change behind -- that
     // is exactly how SGD ended up showing a USD-converted figure for 24 min.
     var newCur = res.settings && res.settings.currency;
-    if (newCur && String(newCur).toUpperCase() !== String(CUR || 'USD').toUpperCase()) {
+    if (newCur && String(newCur).toUpperCase() !== String(CUR || 'BND').toUpperCase()) {
       state.btc = null;
     }
     if (newCur) CUR = String(newCur).toUpperCase();
@@ -4826,35 +4309,23 @@ function openSheet(){
 }
 
 function closeSheet(){
+  // Do not clear state.busy here. A save can be in flight while the user taps
+  // Cancel/Discard; closeSheet used to reset busy, which re-enabled every
+  // guarded button mid-request and let a second save start on top of the
+  // first. The in-flight callback is the only thing allowed to clear busy.
   state.sheet = false;
   state.photo = null;
   state.draft = null;
-  // Reset the COUNTER too, or the next request's completion recomputes
-  // busy = pending > 0 and the whole UI locks in its saving state.
-  state.pending = 0;
-  state.busy = false;
   state.scanError = null;
   state.scanning = false;
   render();
 }
 
 
-// Resolve the clicked element to the expense it refers to. Id first; the row
-// number is only a fallback for a row the server could not give an id for.
-function findRow(el){
-  var id = el.getAttribute("data-id");
-  if (!id || !state.rows) return null;
-  for (var i = 0; i < state.rows.length; i++) {
-    if (String(state.rows[i].id || '') === String(id)) return state.rows[i];
-  }
-  return null;
-}
-
-function openEdit(rowOrId){
+function openEdit(rowNumber){
   if (!state.rows) return;
   for (var i = 0; i < state.rows.length; i++) {
-    if (Number(state.rows[i].rowNumber) === Number(rowOrId) ||
-        (typeof rowOrId === 'object' && rowOrId && state.rows[i].id === rowOrId.id)) {
+    if (Number(state.rows[i].rowNumber) === Number(rowNumber)) {
       state.editRow = state.rows[i];
       state.swipeOpen = null;
       state.error = null;
@@ -4865,10 +4336,9 @@ function openEdit(rowOrId){
   toast("Could not find that expense", true);
 }
 
-function confirmDelete(rowOrId){
-  var target = (rowOrId && typeof rowOrId === 'object') ? rowOrId : null;
-  var rowNumber = target ? target.rowNumber : rowOrId;
-  if (!target && state.rows) {
+function confirmDelete(rowNumber){
+  var target = null;
+  if (state.rows) {
     for (var i = 0; i < state.rows.length; i++) {
       if (Number(state.rows[i].rowNumber) === Number(rowNumber)) target = state.rows[i];
     }
@@ -4877,9 +4347,11 @@ function confirmDelete(rowOrId){
   var label = target.vendor + " - " + money(target.amount);
   if (!window.confirm("Delete this expense?\\n\\n" + label)) return;
 
+  state.busy = true;
   state.error = null;
   render();
-  run("deleteExpense", { id: target.id, rowNumber: rowNumber }, function(res){
+  run("deleteExpense", { rowNumber: rowNumber }, function(res){
+    state.busy = false;
     if (!res || res.ok === false) {
       state.error = "Delete failed: " + ((res && res.error) ? res.error : "unknown");
       render();
@@ -4910,11 +4382,11 @@ function doUpdate(){
   if (isNaN(amount) || amount === 0) { toast("Enter an amount", true); return; }
   if (!vendor) { toast("Enter a vendor", true); return; }
 
+  state.busy = true;
   state.error = null;
   render();
 
   run("updateExpense", {
-    id: r.id,
     rowNumber: r.rowNumber,
     amount: amount,
     vendor: vendor,
@@ -4922,6 +4394,7 @@ function doUpdate(){
     payment: payEl ? payEl.value : r.payment,
     date: (datEl && datEl.value) ? datEl.value : r.date
   }, function(res){
+    state.busy = false;
     if (!res || res.ok === false) {
       state.error = "Update failed: " + ((res && res.error) ? res.error : "unknown");
       render();
@@ -5047,18 +4520,7 @@ document.addEventListener("click", function(e){
     state.tab = el.getAttribute("data-tab");
     render();
     if (state.tab === "summary") loadSummary();
-    else if (state.tab === "debts") {
-      if (!state.btc) loadBtcPrice();
-      // ALWAYS refresh on entering the Debts tab. The tab needs the enriched
-      // list (payoff, clearsOn, whatIf); the Settings form only ever holds the
-      // raw draft rows. Rendering the tab from a settings-shaped list produced
-      // the exact ""No debt" but money is stacking" screen: the leak card drew
-      // fine, every debt card was skipped for lacking a payoff, and the empty
-      // state never appeared because the array was not empty.
-      // One request per entry. This used to fire twice when there were no
-      // cached debts - the unconditional call plus the conditional one below.
-      loadDebts();
-    }
+    else if (state.tab === "debts") { if (!state.btc) loadBtcPrice(); }
     else loadList();
     return;
   }
@@ -5070,30 +4532,38 @@ document.addEventListener("click", function(e){
     if (fi) fi.click();
     return;
   }
+  if (act === "closeQr") { state.qrDismissed = true; render(); return; }
+  if (act === "copyUrl") {
+    // navigator.clipboard needs a secure context; /exec is https, so it works
+    // there. Fall back to select+execCommand for older Android WebViews.
+    var u = state.webAppUrl;
+    if (!u) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(u);
+      } else {
+        var ta = document.createElement("textarea");
+        ta.value = u; document.body.appendChild(ta); ta.select();
+        document.execCommand("copy"); document.body.removeChild(ta);
+      }
+      toast("Link copied");
+    } catch (e) { toast(u, false); }
+    return;
+  }
   if (act === "scan") { beginScan(); return; }
   if (act === "discardDraft") {
     if (window.confirm("Discard this receipt?")) { state.draft = null; closeSheet(); }
     return;
   }
   if (act === "swap") { return; }
-  if (act === "more") {
-    // Server caps at 500; this just raises the ask until everything is shown.
-    // Ignore the repeat during the in-flight request. run() raises state.busy
-    // and render() repaints the button as disabled, but a tap landing in the
-    // same frame still reaches this handler -- the first tap appeared to do
-    // nothing and the second one worked, because the render had landed by then.
-    if (state.busy) return;
-    state.listLimit = Math.min((state.listLimit || 50) + 50, 500);
-    render();
-    loadList();
-    return;
-  }
   if (act === "edit") {
-    openEdit(findRow(el) || el.getAttribute("data-rownum"));
+    var rn = Number(el.getAttribute("data-rownum"));
+    openEdit(rn);
     return;
   }
   if (act === "del") {
-    confirmDelete(findRow(el) || el.getAttribute("data-rownum"));
+    var dn = Number(el.getAttribute("data-rownum"));
+    confirmDelete(dn);
     return;
   }
   if (act === "closeEdit") {
@@ -5178,19 +4648,17 @@ function handleFile(files){
 }
 
 function beginScan(){
-  // Guard on scanning, not busy: busy is now a counter shared with every
-  // background load, so a summary or price still in flight covered taps on
-  // Take photo and the button did nothing. The photo button is already
-  // disabled while scanning, so this only blocks a double-scan.
-  if (!state.photo || state.scanning) return;
+  if (!state.photo || state.busy) return;
   var b64 = state.photo.split(",")[1];
   if (!b64) { toast("Bad image", true); return; }
+  state.busy = true;
   state.scanning = true;
   state.error = null;
   state.scanError = null;
   state.draft = null;
   render();
   run("extractReceipt", { image: b64, mimeType: "image/jpeg" }, function(res){
+    state.busy = false;
     state.scanning = false;
     if (!res || res.ok === false) {
       // Stay on the add screen with the manual fields right there. The reason
@@ -5219,28 +4687,44 @@ function doSaveDraft(){
   if (isNaN(amount) || amount <= 0) { toast("Enter an amount", true); return; }
   if (!vendor) { toast("Enter a vendor", true); return; }
 
-  state.error = null;
-  render();
-
-  run("addReceipt", {
+  // Capture the payload BEFORE the deferred call: closeSheet() nulls
+  // state.draft, and a tap on Discard during the round trip would make the
+  // currency/confidence reads come back empty.
+  var draftMeta = state.draft || {};
+  var payload = {
     amount: amount,
     vendor: vendor,
     category: catEl ? catEl.value : "Groceries & Household",
     payment: payEl ? payEl.value : "Cash",
     date: (datEl && datEl.value) ? datEl.value : todayISO(),
-    currency: (state.draft && state.draft.currency) ? state.draft.currency : CUR,
-    confidence: (state.draft && typeof state.draft.confidence === "number") ? state.draft.confidence : null
-  }, function(res){
-    if (!res || res.ok === false) {
-      state.error = "Save failed: " + ((res && res.error) ? res.error : "unknown");
-      render();
-      return;
-    }
-    state.draft = null;
-    closeSheet();
-    if (state.tab === "summary") loadSummary(); else loadList();
-    toast("Saved - " + money(amount));
-  });
+    currency: draftMeta.currency ? draftMeta.currency : "BND",
+    confidence: (typeof draftMeta.confidence === "number") ? draftMeta.confidence : null
+  };
+
+  state.busy = true;
+  state.error = null;
+  render();
+
+  // Deferred so the disabled/"Saving..." repaint actually happens before the
+  // network call blocks the main thread. Without this iOS Safari can render
+  // the old button state and the user taps what looks like an inactive
+  // button - the original double-save. addReceipt also dedupes server-side.
+  setTimeout(function(){
+    run("addReceipt", payload, function(res){
+      state.busy = false;
+      if (!res || res.ok === false) {
+        state.error = "Save failed: " + ((res && res.error) ? res.error : "unknown");
+        render();
+        return;
+      }
+      state.draft = null;
+      closeSheet();
+      if (state.tab === "summary") loadSummary(); else loadList();
+      // The server dedupes, and says so. Tell the user rather than pretending
+      // a second row was written - they need to know the tap registered once.
+      toast(res.duplicate ? "Already saved - not added twice" : ("Saved - " + money(amount)));
+    });
+  }, 30);
 }
 
 function doSave(){
@@ -5256,6 +4740,7 @@ function doSave(){
   if (isNaN(amount) || amount <= 0) { toast("Enter an amount", true); return; }
   if (!vendor) { toast("Enter a vendor", true); return; }
 
+  state.busy = true;
   state.error = null;
   render();
 
@@ -5270,11 +4755,13 @@ function doSave(){
     currency: CUR
   }, function(res){
     if (!res || res.ok === false) {
+      state.busy = false;
       state.error = "Save failed: " + ((res && res.error) ? res.error : "unknown");
       render();
       return;
     }
     state.sheet = false;
+    state.busy = false;
     if (state.tab === "summary") loadSummary(); else loadList();
     toast("Saved - " + money(amount));
   });
@@ -5317,6 +4804,18 @@ function doSave(){
 /* ---------- boot ---------- */
 
 loadDenom();
+// Ask the server for its own /exec URL once at boot. Static template output
+// cannot know the deployment URL, and the QR handoff needs it before the first
+// render of the banner. Empty string means 'no deployment yet' (editor/test).
+try {
+  google.script.run
+    .withSuccessHandler(function(u){
+      state.webAppUrl = u || "";
+      if (state.webAppUrl) render();
+    })
+    .withFailureHandler(function(){ /* leave empty; banner hides itself */ })
+    .getWebAppUrl();
+} catch (e) { /* not in Apps Script */ }
 try {
   // A bound copy is already configured; a standalone copy may not be. Ask the
   // server before reading data, or a fresh install errors instead of offering

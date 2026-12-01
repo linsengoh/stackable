@@ -3,7 +3,11 @@
 
 **How much bitcoin can you actually stack this month?**
 
-Most budgeting apps tell you what you spent. Stackable answers the question you actually have: after rent, after the card payments, after the groceries — how much is genuinely left to put into bitcoin this month? And it answers it in sats.
+Most budgeting apps tell you what you spent. This one tells you what your debt is costing you in bitcoin you would otherwise be stacking.
+
+Your card's interest rate is an abstraction. 21% means little. But "this card costs you 27,518 sats a month" — and "clearing it frees 388,493 sats a month" — is a tradeoff you can actually feel. Stackable prices every one of your debts in sats, next to the interest, so you can see what each one is quietly taking from your stack.
+
+It answers the question you actually have: after rent, after the card payments, after the groceries — how much is genuinely left to put into bitcoin this month? And it answers it in sats.
 
 One Google Sheet. One script. No account, no subscription, no company holding your data. Free.
 
@@ -31,58 +35,55 @@ One Google Sheet. One script. No account, no subscription, no company holding yo
 
 ---
 
-## Install (about 5 minutes)
+## Install (about 2 minutes)
 
-You need one Google account. Everything below is free.
+**Setup needs a computer or tablet.** It's a two-minute job on desktop; after that you use Stackable entirely on your phone, as a home-screen app. Everything is free, and you need one Google account.
 
-### 1. Copy the code
+### 1. Copy the template
 
-Open **[code.gs](https://github.com/linsengoh/stackable/blob/main/code.gs)** and press the **copy** button (the little clipboard icon, top right of the code box).
+Click **[this template link](https://docs.google.com/spreadsheets/d/1Ley7W2KndzjpqPas9rAYi6wec3hnukpeb-KfDFtV9fQ/copy)** and answer **Make a copy**.
 
-If that link is broken, open the repo and click `code.gs`.
+You get a private Sheet in your own Drive with the app already inside it. Timezone, permissions and the web-app defaults are already configured — there is nothing to paste.
 
-### 2. Create the script
+### 2. Deploy the web app
 
-1. Go to **[script.new](https://script.new)**
-2. Name the project `Stackable`
-3. Delete the sample code in the editor
-4. Paste what you copied
-5. Press **Save** (⌘S / Ctrl+S)
+In your copied Sheet:
 
-### 3. Deploy it
-
-1. **Deploy → New deployment**
-2. Click the gear icon next to "Select type" → **Web app**
-3. **Description:** `v1`
+1. **Extensions → Apps Script**
+2. **Deploy → New deployment**
+3. Click the gear icon next to "Select type" → **Web app**
 4. **Execute as:** **Me**
 5. **Who has access:** **Only myself**
-6. **Deploy**
+6. **Deploy**, then authorise when Google asks
 
 Google will warn you the app isn't verified. That's expected — it's your own script, not someone else's:
 
 > **Advanced** → **Go to Stackable (unsafe)**
 
-It will ask for permission to access your spreadsheets and Google Drive. That's how it creates and reads your ledger.
+It will ask for permission to access your spreadsheets and Google Drive. That's how it reads your ledger.
+
+It also needs to call external APIs — bitcoin price, exchange rates, and Gemini when you scan a receipt.
 
 ### Why "Only myself" matters
 
 A web app set to **Anyone** runs as you, reading your sheet, for anyone who has the URL. A shared link would be a shared bank statement. Keep it on **Only myself**. If you ever change it for testing, change it back.
 
-### 4. Open it and connect
+### 3. Move it to your phone
 
-You'll get a URL like:
+Copy the `/exec` URL from the deployment:
 
 ```
 https://script.google.com/macros/s/AKfycb.../exec
 ```
 
-Open it. The app offers to create a spreadsheet called **Stackable** in your own Drive — tap Connect. You don't need to make one or paste any IDs.
+Open it on your **computer** first. Because the screen is wide, Stackable shows an **"Open Stackable on your phone"** panel with a QR code:
 
-Then **add it to your home screen** so it opens like an app:
-- **iPhone:** Share → Add to Home Screen
-- **Android:** Menu → Add to Home screen
+- **Scan it with your phone camera.** Open the link in **Safari** on iPhone or **Chrome** on Android, signed into the same Google account.
+- Then **Share → Add to Home Screen** (iPhone) or **Menu → Add to home screen** (Android).
 
-### 5. Fill in your numbers
+No QR scanner? Tap **Copy link** and send the URL to yourself.
+
+### 4. Fill in your numbers
 
 Settings asks for five things:
 
@@ -229,7 +230,7 @@ Free-tier Gemini can take 20–40 seconds on a cold start. Better light, closer 
 
 ## Privacy, plainly
 
-Your spreadsheet is yours. The only outbound requests are bitcoin price and exchange-rate lookups, plus Google's Gemini API when you scan a receipt. No analytics, no telemetry, no copy of your data anywhere but your own Drive.
+Your spreadsheet is yours. The only outbound requests are bitcoin price and exchange-rate lookups, plus Google's Gemini API when you scan a receipt. The setup QR code is an image generated by a public QR service, which sees only your app's deployment URL — never your data. No analytics, no telemetry, no copy of your data anywhere but your own Drive.
 
 Everyone who uses Stackable deploys their own copy, with their own sheet and their own URL. Nobody shares an instance. Nobody can reach anyone else's data.
 
