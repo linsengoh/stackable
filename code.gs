@@ -2581,10 +2581,12 @@ function render(){
 // installed-PWA display mode, and can be dismissed for the session.
 function qrBannerHtml(){
   if (state.qrDismissed) return '';
-  // No viewport gate while this is being fixed. If window.location is empty the
-  // panel still renders and shows a diagnostic instead of vanishing silently,
-  // so 'nothing appears' can never happen again.
-  var url = state.webAppUrl;
+  // Desktop-only: a phone user is already on the phone, so a QR telling them to
+  // scan with their phone is nonsense. Hidden below 768px and inside an
+  // installed home-screen app.
+  if (!isDesktopViewport()) return '';
+  if (isStandalonePwa()) return '';
+  if (!state.webAppUrl) return '';   // no deployment URL yet: nothing useful to show
   var qr = 'https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=' + encodeURIComponent(state.webAppUrl);
   var h = '<div class="qrb">';
   h += '<div class="qrb-top"><div class="qrb-t">Open Stackable on your phone</div>';
@@ -4802,27 +4804,33 @@ function doSave(){
 /* ---------- boot ---------- */
 
 loadDenom();
-// The canonical URL is whatever the browser is already showing. Reading it from
-// window.location is exact, instant, and needs no server call.
+// The URL for the QR must come from the SERVER, not from window.location,
 //
-// The first version asked the server for ScriptApp.getService().getUrl(). That
-// returned null for a real deployment, the failure was swallowed, and the QR
-// banner silently never appeared. A value the browser already holds cannot
-// fail that way. /dev and the editor are rejected so a test run never puts a
-// broken QR on screen.
-// Take the URL unconditionally. Apps Script sometimes serves the page from a
-// googleusercontent.com echo URL rather than the original /exec one, so any
-// check for '/exec' in the string silently failed and the banner never drew.
-// A URL is a URL: if the browser has one, use it. If it is a googleusercontent
-// echo, it still resolves to this deployment.
+// Apps Script serves a /exec page through googleusercontent.com, so
+// window.location.href reports that CDN string, not the deployment URL. A QR
+// built from it opens a blank page - the CDN URL only resolves inside the
+// session that was just served. ScriptApp.getService().getUrl() is the only
+// source that knows the real /exec address.
+//
+// The server value wins when present; the browser value is only a fallback, and
+// only when it is NOT a googleusercontent echo.
 try {
-  var currentUrl = String(window.location.href || "");
-  if (currentUrl) state.webAppUrl = currentUrl.split("#")[0];
+  var here = String(window.location.href || "");
+  if (here && here.indexOf("googleusercontent.com") === -1) {
+    state.webAppUrl = here.split("#")[0];
+  }
 } catch (e) { /* not in a browser */ }
-// Force one paint now that the URL is known. Without this the configured-app
-// path only renders when loadSummary() returns, and the first render had run
-// before state.webAppUrl was set - so the banner was built with an empty URL
-// and never appeared. Explicit, unconditional, not dependent on network order.
+try {
+  google.script.run
+    .withSuccessHandler(function(u){
+      if (!u) return;            // no deployment (editor/HEAD): keep the fallback
+      state.webAppUrl = String(u);
+      render();                  // repaint so the banner uses the canonical URL
+    })
+    .withFailureHandler(function(){ /* keep whatever fallback we have */ })
+    .getWebAppUrl();
+} catch (e) { /* not in Apps Script */ }
+// One paint now, so the panel shows immediately even before the server answers.
 try { render(); } catch (e) { /* app not mounted yet */ }
 try {
   // A bound copy is already configured; a standalone copy may not be. Ask the
