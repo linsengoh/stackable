@@ -4804,18 +4804,20 @@ function doSave(){
 /* ---------- boot ---------- */
 
 loadDenom();
-// Ask the server for its own /exec URL once at boot. Static template output
-// cannot know the deployment URL, and the QR handoff needs it before the first
-// render of the banner. Empty string means 'no deployment yet' (editor/test).
+// The canonical URL is whatever the browser is already showing. Reading it from
+// window.location is exact, instant, and needs no server call.
+//
+// The first version asked the server for ScriptApp.getService().getUrl(). That
+// returned null for a real deployment, the failure was swallowed, and the QR
+// banner silently never appeared. A value the browser already holds cannot
+// fail that way. /dev and the editor are rejected so a test run never puts a
+// broken QR on screen.
 try {
-  google.script.run
-    .withSuccessHandler(function(u){
-      state.webAppUrl = u || "";
-      if (state.webAppUrl) render();
-    })
-    .withFailureHandler(function(){ /* leave empty; banner hides itself */ })
-    .getWebAppUrl();
-} catch (e) { /* not in Apps Script */ }
+  var currentUrl = String(window.location.href || "");
+  if (currentUrl.indexOf("/exec") !== -1) {
+    state.webAppUrl = currentUrl.split("#")[0];
+  }
+} catch (e) { /* not in a browser */ }
 try {
   // A bound copy is already configured; a standalone copy may not be. Ask the
   // server before reading data, or a fresh install errors instead of offering
