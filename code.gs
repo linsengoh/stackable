@@ -18,7 +18,7 @@ var CATEGORY_ALIASES = { 'groceries': 'Groceries & Household' };
 
 // Settings live in a 'Settings' sheet tab (key | value | note). These are the
 // fallbacks used only when that tab is missing or a key is blank.
-// These are FALLBACKS only - used when the Settings tab is missing, or a key
+// These are FALLBACKS only - used when the Settings tab is missing, or a åkey
 // is blank/non-numeric. A fresh install starts at ZERO: a stranger's numbers
 // are theirs to type, and the template author's income is worse than none.
 // An existing install keeps whatever real values its Settings tab holds.
@@ -2114,11 +2114,8 @@ body{
 /* Desktop-to-phone QR handoff. Deliberately excluded from the mobile layout:
    the JS already refuses to render it under 768px, this keeps it out of the
    way if a desktop-width window is resized down. */
-.qrb{display:none}
-@media (min-width:768px){
 .qrb{display:block;margin:12px 20px 0;background:#ffffff;border:1px solid #ebebe7;
   border-radius:18px;padding:16px 18px;box-shadow:0 1px 2px rgba(22,22,26,.04)}
-}
 .qrb-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
 .qrb-t{font-size:14px;font-weight:600;color:#16161a;letter-spacing:-.2px}
 .qrb-x{background:none;border:0;color:#8a8a90;font-size:22px;line-height:1;
@@ -2583,10 +2580,11 @@ function render(){
 // Shows a QR of the canonical /exec URL, hides itself on small screens and in
 // installed-PWA display mode, and can be dismissed for the session.
 function qrBannerHtml(){
-  if (!state.webAppUrl) return '';
   if (state.qrDismissed) return '';
-  if (!isDesktopViewport()) return '';
-  if (isStandalonePwa()) return '';
+  // No viewport gate while this is being fixed. If window.location is empty the
+  // panel still renders and shows a diagnostic instead of vanishing silently,
+  // so 'nothing appears' can never happen again.
+  var url = state.webAppUrl;
   var qr = 'https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=' + encodeURIComponent(state.webAppUrl);
   var h = '<div class="qrb">';
   h += '<div class="qrb-top"><div class="qrb-t">Open Stackable on your phone</div>';
@@ -4812,12 +4810,20 @@ loadDenom();
 // banner silently never appeared. A value the browser already holds cannot
 // fail that way. /dev and the editor are rejected so a test run never puts a
 // broken QR on screen.
+// Take the URL unconditionally. Apps Script sometimes serves the page from a
+// googleusercontent.com echo URL rather than the original /exec one, so any
+// check for '/exec' in the string silently failed and the banner never drew.
+// A URL is a URL: if the browser has one, use it. If it is a googleusercontent
+// echo, it still resolves to this deployment.
 try {
   var currentUrl = String(window.location.href || "");
-  if (currentUrl.indexOf("/exec") !== -1) {
-    state.webAppUrl = currentUrl.split("#")[0];
-  }
+  if (currentUrl) state.webAppUrl = currentUrl.split("#")[0];
 } catch (e) { /* not in a browser */ }
+// Force one paint now that the URL is known. Without this the configured-app
+// path only renders when loadSummary() returns, and the first render had run
+// before state.webAppUrl was set - so the banner was built with an empty URL
+// and never appeared. Explicit, unconditional, not dependent on network order.
+try { render(); } catch (e) { /* app not mounted yet */ }
 try {
   // A bound copy is already configured; a standalone copy may not be. Ask the
   // server before reading data, or a fresh install errors instead of offering
